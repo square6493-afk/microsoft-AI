@@ -1,8 +1,8 @@
-// options.js — 設定頁：模式、AI 服務、下載、提醒。
+// options.js — 設定頁：模式、AI 服務、下載、行事曆、提醒。
 // 設定存在 chrome.storage.local 的 settings，金鑰只留在使用者自己的瀏覽器。
 "use strict";
 // 對應設定頁上同名 id 的輸入欄位
-const FIELDS = ["provider", "endpoint", "deployment", "apiVersion", "model", "geminiModel", "apiKey", "remindHours"];
+const FIELDS = ["calendarApp", "provider", "endpoint", "deployment", "apiVersion", "model", "geminiModel", "apiKey", "remindHours"];
 const DEFAULTS = {
   demoMode: false,
   provider: "azure",
@@ -14,6 +14,7 @@ const DEFAULTS = {
   geminiModel: "gemini-3.6-flash",
   remindHours: 24,
   autoFile: true,
+  calendarApp: "outlook",
 };
 const $ = (id) => document.getElementById(id);
 
