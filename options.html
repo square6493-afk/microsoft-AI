@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>ee-class AI 小幫手｜設定</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif; background: #f4f2ef; color: #333; }
+  .wrap { max-width: 640px; margin: 32px auto; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; padding-bottom: 8px; border-bottom: 3px solid #8a7a6c; }
+  .sub { color: #777; margin: 0 0 18px; }
+  .card { background: #fff; border: 1px solid #e3e0dc; border-radius: 3px; padding: 18px 20px; margin-bottom: 14px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%; padding: 8px 10px; border: 1px solid #c9c4be; border-radius: 3px; font-size: 14px; }
+  .hint { font-size: 12px; color: #777; margin-top: 4px; line-height: 1.5; }
+  .switch { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+  .switch input { width: 18px; height: 18px; }
+  .hidden { display: none; }
+  button { background: #8a7a6c; color: #fff; border: none; padding: 8px 16px; border-radius: 3px; font-size: 14px; cursor: pointer; } button:hover { background: #6f6155; }
+  button.secondary { background: #fff; color: #333; border: 1px solid #c9c4be; } button.secondary:hover { background: #f6f4f1; }
+  .actions { display: flex; gap: 8px; align-items: center; }
+  #msg { font-size: 13px; }
+  .ok { color: #15803d; } .bad { color: #b91c1c; }
+  ul { padding-left: 20px; line-height: 1.7; font-size: 13px; color: #334155; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ee-class AI 小幫手 <span id="ver" style="font-size:13px;color:#64748b;font-weight:400"></span></h1>
+  <p class="sub">國立中央大學 ee-class 的 AI 助手：作業期限總覽、公告重點摘要、教材 AI 助教</p>
+
+  <div class="card">
+    <h2>模式</h2>
+    <label class="switch"><input type="checkbox" id="demoMode"> 示範模式（使用假資料，不需要 API 金鑰）</label>
+    <div class="hint">適合簡報與 Demo 展示。關閉後會讀取你真正的 ee-class 課程，並呼叫你設定的 AI 服務。</div>
+  </div>
+
+  <div class="card" id="aiCard">
+    <h2>AI 服務設定</h2>
+    <label for="provider">服務提供者</label>
+    <select id="provider">
+      <option value="azure">Azure OpenAI（Microsoft）</option>
+      <option value="gemini">Google Gemini（有免費額度）</option>
+      <option value="openai">OpenAI</option>
+    </select>
+
+    <div id="geminiFields" class="hidden">
+      <label for="geminiModel">模型</label>
+      <select id="geminiModel">
+        <option value="gemini-3.6-flash">Gemini 3.6 Flash（推薦）</option>
+        <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+        <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite（最快）</option>
+      </select>
+      <div class="hint">
+        取得金鑰：用 Google 帳號登入 <a href="https://aistudio.google.com/apikey" target="_blank">Google AI Studio</a> →「Create API key」→ 複製貼到下方。
+        注意：免費版可能會用送出的內容改進 Google 產品，請勿送出敏感資料。
+      </div>
+    </div>
+
+    <div id="azureFields">
+      <label for="endpoint">Azure 端點（Endpoint）</label>
+      <input type="text" id="endpoint" placeholder="https://你的資源名稱.openai.azure.com">
+      <label for="deployment">部署名稱（Deployment name）</label>
+      <input type="text" id="deployment" placeholder="例如 gpt-4o-mini">
+      <label for="apiVersion">API 版本</label>
+      <input type="text" id="apiVersion" placeholder="2024-10-21">
+      <div class="hint">在 Azure AI Foundry 建立模型部署後，可在「部署詳細資料」頁面找到端點、金鑰與部署名稱。學生可申請 Azure for Students 免費額度。</div>
+    </div>
+
+    <div id="openaiFields" class="hidden">
+      <label for="model">模型</label>
+      <input type="text" id="model" placeholder="gpt-4o-mini">
+    </div>
+
+    <label for="apiKey" id="keyLabel">API 金鑰</label>
+    <input type="password" id="apiKey" placeholder="只會存在你自己的瀏覽器">
+    <div class="hint">金鑰只儲存在本機瀏覽器（chrome.storage.local），不會上傳到其他地方。</div>
+  </div>
+
+  <div class="card">
+    <h2>提醒</h2>
+    <label for="remindHours">截止前幾小時發出桌面通知</label>
+    <input type="number" id="remindHours" min="1" max="168">
+  </div>
+
+  <div class="actions">
+    <button id="save">儲存設定</button>
+    <button id="test" class="secondary">測試 AI 連線</button>
+    <span id="msg"></span>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h2>隱私說明</h2>
+    <ul>
+      <li>插件只在 ncueeclass.ncu.edu.tw 上運作，使用你已登入的身分讀取頁面，<b>不需要也不會儲存你的帳號密碼</b>。</li>
+      <li>只有在你按下「摘要」「AI 找期限」或在 AI 助教送出問題時，才會把<b>目前頁面的文字</b>送到你設定的 AI 服務。</li>
+      <li>作業期限清單只存在你的瀏覽器中。讀取課程時每門課間隔 0.3 秒，避免造成學校伺服器負擔。</li>
+    </ul>
+  </div>
+</div>
+<script src="options.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+# 系統與編輯器產生的檔案
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# 打包檔
+*.zip
+*.crx
+*.pem
+
+# 不要上傳任何金鑰或個人設定
+.env
+*.key
