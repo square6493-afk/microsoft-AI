@@ -17,7 +17,6 @@ const DEFAULTS = {
   geminiModel: "gemini-3.6-flash",
   remindHours: 24,
   autoFile: true,
-  calendarApp: "outlook",
 };
 
 async function getSettings() {

@@ -544,41 +544,6 @@
     return text;
   }
 
-  // 5) 匯出成 .ics 行事曆（Outlook / Google 日曆 / Apple 日曆都能匯入）
-  function toICS(items) {
-    const pad = (n) => String(n).padStart(2, "0");
-    const fmt = (d) =>
-      `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(
-        d.getUTCMinutes()
-      )}00Z`;
-    const esc = (s) => String(s || "").replace(/([,;\\])/g, "\\$1").replace(/\n/g, "\\n");
-    const now = fmt(new Date());
-    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//NCU ee-class AI Helper//ZH-TW", "CALSCALE:GREGORIAN"];
-    items.forEach((it, i) => {
-      const isDeadline = !((it.source === "calendar" || it.source === "bulletin") && !/^(作業|截止)$/.test(it.type));
-      const at = new Date(it.deadline);
-      const start = isDeadline ? new Date(at.getTime() - 30 * 60000) : at;
-      const end = isDeadline ? at : new Date(at.getTime() + 60 * 60000);
-      lines.push(
-        "BEGIN:VEVENT",
-        `UID:eeai-${i}-${at.getTime()}@ncueeclass`,
-        `DTSTAMP:${now}`,
-        `DTSTART:${fmt(start)}`,
-        `DTEND:${fmt(end)}`,
-        `SUMMARY:${esc(`【${it.course}】${it.title}${isDeadline ? " 截止" : ""}`)}`,
-        `DESCRIPTION:${esc(it.url || "")}`,
-        "BEGIN:VALARM",
-        "TRIGGER:-P1D",
-        "ACTION:DISPLAY",
-        `DESCRIPTION:${isDeadline ? "明天截止" : "明天要考試／活動"}`,
-        "END:VALARM",
-        "END:VEVENT"
-      );
-    });
-    lines.push("END:VCALENDAR");
-    return lines.join("\r\n");
-  }
-
   root.EEParser = {
     extractCourses,
     extractDeadlines,
@@ -605,7 +570,6 @@
     safeName,
     parseDates,
     extractMainText,
-    toICS,
     clean,
   };
 })(typeof window !== "undefined" ? window : globalThis);
