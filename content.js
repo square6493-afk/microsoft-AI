@@ -1,9 +1,9 @@
 // content.js — 在 ee-class 頁面右側加上「小幫手」側欄。
 //
 // 結構：
-//   1. 小工具與共用函式（設定、AI 呼叫、下載、課程資料、公告附件）
+//   1. 小工具與共用函式（設定、AI 呼叫、行事曆連結、下載、課程資料、公告與行事曆讀取）
 //   2. 側欄外框（Shadow DOM）、分頁切換
-//   3. DeadlinesView  期限：最近事件＋作業清單，到期提醒
+//   3. DeadlinesView  期限：最近事件＋作業清單＋行事曆，加到行事曆、到期提醒
 //   4. BulletinsView  公告：AI 摘要、依單元排列與附件下載
 //   5. MaterialsView  教材：最新教材／本頁／公告附件／整門課，智慧命名、分資料夾、PDF 拆頁
 //   6. ChatView       AI 助教：根據目前頁面回答問題
@@ -46,6 +46,28 @@
     get: (k) => chrome.storage.local.get(k),
     set: (o) => chrome.storage.local.set(o),
   };
+  let calApp = "outlook";
+  const calName = () => (calApp === "google" ? "Google 日曆" : "Outlook");
+  chrome.storage.local.get("settings").then(({ settings = {} }) => (calApp = settings.calendarApp || "outlook"));
+  chrome.storage.onChanged.addListener((c) => c.settings && (calApp = (c.settings.newValue || {}).calendarApp || "outlook"));
+  // 行事曆裡的「事件」（考試、活動、停課）從那個時間開始；作業和「截止」類則是截止前 30 分鐘到截止
+  const isEventItem = (x) => x.source === "calendar" && !/^(作業|截止)$/.test(x.type);
+  // 「新增事件」連結（時間一律用 UTC，避免時區解析問題）
+  function calendarUrl(x, d) {
+    const isDeadline = !isEventItem(x);
+    const start = isDeadline ? new Date(d.getTime() - 30 * 60000) : d;
+    const end = isDeadline ? d : new Date(d.getTime() + 60 * 60000);
+    const title = `${isDeadline ? "截止｜" : ""}${x.title}（${P.shortCourse(x.course)}）`;
+    const body = `ee-class：${x.url && x.url !== "#" ? x.url : ORIGIN + "/dashboard"}`;
+    if (calApp === "google") {
+      const g = (t) => t.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+      const q = new URLSearchParams({ action: "TEMPLATE", text: title, dates: `${g(start)}/${g(end)}`, details: body, location: "ee-class" });
+      return "https://calendar.google.com/calendar/render?" + q.toString();
+    }
+    const iso = (t) => t.toISOString().replace(/\.\d{3}Z$/, "Z");
+    const q = new URLSearchParams({ rru: "addevent", subject: title, startdt: iso(start), enddt: iso(end), body, location: "ee-class" });
+    return "https://outlook.office.com/calendar/action/compose?" + q.toString();
+  }
 
   async function settings() {
     const { settings = {} } = await storage.get("settings");
@@ -164,6 +186,7 @@
     const hideDone = h("input", { type: "checkbox", checked: true, onchange: () => render() });
     let items = [];
     let showFar = false;
+    const noticeBox = h("div", { class: "notice", role: "status" });
 
     const el = h(
       "section",
@@ -172,8 +195,10 @@
         "div",
         { class: "toolbar" },
         h("button", { class: "btn primary", onclick: () => refresh(true) }, "重新整理"),
+        h("button", { class: "btn", onclick: exportAll, title: "把所有還沒交的期限一次加到行事曆" }, "全部加到行事曆"),
         h("button", { class: "btn", onclick: aiExtract, title: "用 AI 讀取本頁，找出期限" }, "用 AI 找本頁期限")
       ),
+      noticeBox,
       h("label", { class: "small check" }, hideDone, " 隱藏已繳交"),
       status,
       list
@@ -232,6 +257,40 @@
           await sleep(300);
         }
 
+        // 3b) 各課程行事曆：老師另外加的考試、報告、活動（作業清單裡沒有的才補上）
+        const calItems = [];
+        const now0 = new Date();
+        const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        const calStart = ymd(new Date(now0.getTime() - 14 * 864e5)), calEnd = ymd(new Date(now0.getTime() + 180 * 864e5));
+        for (let i = 0; i < courses.length; i++) {
+          const c = courses[i];
+          status.textContent = `正在讀取行事曆 ${i + 1}/${courses.length}：${c.name}`;
+          try {
+            const evs = await fetchCourseCalendar(c.id, calStart, calEnd);
+            evs.forEach((e) => {
+              const title = P.clean(String(e.title || "").replace(/<[^>]+>/g, " "));
+              const raw = String(e.start || "");
+              if (!title || !raw) return;
+              let d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw + "T23:59:00" : raw.replace(" ", "T"));
+              if (isNaN(d)) return;
+              const tag = P.kindTag(title);
+              calItems.push({
+                courseId: c.id,
+                course: c.name,
+                title,
+                type: tag === "考試" ? "考試" : "行事曆",
+                deadline: d.toISOString(),
+                status: "unknown",
+                url: `${ORIGIN}/course/calendar/${c.id}`,
+                source: "calendar",
+              });
+            });
+          } catch (e) {
+            console.warn("[ee-class AI] 行事曆讀取失敗", c.name, e);
+          }
+          await sleep(200);
+        }
+
         // 4) 合併：同一個作業網址只留一筆；時間以最近事件為準，繳交狀態以作業清單為準
         const byUrl = new Map();
         const keyOf = (x) => (x.url ? new URL(x.url).pathname : x.title + "|" + x.deadline);
@@ -242,6 +301,16 @@
           byUrl.set(k, old ? { ...old, deadline: e.deadline, course: e.course || old.course } : e);
         });
         const found = [...byUrl.values()];
+        // 行事曆裡和作業同名的（同課程、同標題）就不重複列出
+        const norm = (t) => P.clean(t).replace(/\s+/g, "").toLowerCase();
+        const known = new Set(found.map((x) => norm(x.course) + "|" + norm(x.title)));
+        calItems.forEach((x) => {
+          const k = norm(x.course) + "|" + norm(x.title);
+          if (!known.has(k)) {
+            known.add(k);
+            found.push(x);
+          }
+        });
         if (!found.length && !courses.length) {
           status.textContent = "";
           list.replaceChildren(
@@ -256,7 +325,7 @@
         const now = Date.now();
         await storage.set({ deadlines: items, deadlinesAt: now, deadlinesVer: VERSION });
         chrome.runtime.sendMessage({ type: "checkNow" });
-        status.textContent = `最近事件 ${events.length} 筆＋${courses.length} 門課的作業清單，共 ${items.length} 項｜${new Date(now).toLocaleTimeString("zh-TW")}`;
+        status.textContent = `最近事件 ${events.length} 筆＋${courses.length} 門課的作業清單與行事曆，共 ${items.length} 項｜${new Date(now).toLocaleTimeString("zh-TW")}`;
         render();
       } catch (e) {
         status.textContent = "";
@@ -302,6 +371,36 @@
         status.textContent = "";
         list.prepend(h("div", { class: "error" }, e.message));
       }
+    }
+
+    // 一次匯出：存成 .ics（下載／ee-class／ee-class-期限.ics），再打開對應行事曆的匯入頁
+    async function exportAll() {
+      const future = items.filter((x) => x.status !== "done" && new Date(x.deadline) > Date.now());
+      if (!future.length) return (status.textContent = "目前沒有要加到行事曆的期限。");
+      const url = URL.createObjectURL(new Blob([P.toICS(future)], { type: "text/calendar;charset=utf-8" }));
+      const r = await new Promise((res) =>
+        chrome.runtime.sendMessage({ type: "download", url, folder: "ee-class", base: "ee-class-期限", ext: ".ics" }, res)
+      );
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (!r || !r.ok) return (status.textContent = "存檔失敗：" + ((r && r.error) || "未知原因"));
+      if (calApp === "google") {
+        window.open("https://calendar.google.com/calendar/r/settings/export", "_blank", "noopener");
+        showNotice(
+          `已存成「下載／ee-class／ee-class-期限.ics」（${future.length} 項）。還差一步：在剛打開的 Google 日曆「匯入」頁，` +
+            `按「從電腦選取檔案」選這個檔案，再按「匯入」，期限才會出現在行事曆上。`
+        );
+      } else {
+        window.open("https://outlook.office.com/calendar/addcalendar", "_blank", "noopener");
+        showNotice(
+          `已存成「下載／ee-class／ee-class-期限.ics」（${future.length} 項）。還差一步：在剛打開的 Outlook 選「從檔案上傳」選這個檔案；` +
+            `或直接按兩下檔案，用 Outlook 開啟後匯入。`
+        );
+      }
+    }
+
+    // 期限分頁上方的提示框（可關閉），用來說明「還差哪一步」
+    function showNotice(text) {
+      noticeBox.replaceChildren(h("span", {}, text), h("button", { class: "link", onclick: () => noticeBox.replaceChildren() }, "知道了"));
     }
 
     function alertBox(msg) {
@@ -356,6 +455,18 @@
           : x.status === "todo"
           ? h("span", { class: "badge todo" }, "未交")
           : null;
+      const calBtn = h(
+        "button",
+        {
+          class: "cal",
+          title: `在${calName()}新增這個事件`,
+          onclick: () => {
+            window.open(calendarUrl(x, d), "_blank", "noopener");
+            showNotice(`已在新分頁打開${calName()}，標題和時間都填好了。按頁面上方的「儲存」，才會真的加進行事曆。`);
+          },
+        },
+        `加到 ${calName()}`
+      );
       return h(
         "div",
         { class: `item u-${urgency}` },
@@ -369,7 +480,8 @@
           "div",
           { class: "iwhen" },
           h("div", { class: "cd" }, countdown(d)),
-          h("div", { class: "when" }, "截止 " + fmtDate(d))
+          h("div", { class: "when" }, (isEventItem(x) ? "" : "截止 ") + (x.allDay ? fmtDate(d).replace(/ \d{2}:\d{2}$/, "") : fmtDate(d))),
+          ms > 0 ? calBtn : null
         )
       );
     }
@@ -918,6 +1030,24 @@
     });
   }
 
+  // ---------- 共用：課程行事曆 ----------
+  // 行事曆頁面裡有 /ajax/sys.pages.course_calendar/getCalendarData/?courseId=…&ajaxAuth=… 的網址，
+  // 加上 start/end（YYYY-MM-DD）就能取得事件 JSON：[{ title, start, end, className, … }]
+  async function fetchCourseCalendar(cid, start, end) {
+    const res = await fetch(`${ORIGIN}/course/calendar/${cid}`, { credentials: "include" });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const m = html.match(/['"](\/ajax\/sys\.pages\.course_calendar\/getCalendarData\/[^'"]*)['"]/);
+    if (!m) return [];
+    const u = new URL(m[1].replace(/&amp;/g, "&"), ORIGIN);
+    u.searchParams.set("start", start);
+    u.searchParams.set("end", end);
+    const r = await fetch(u.href, { credentials: "include" });
+    if (!r.ok) return [];
+    const data = await r.json().catch(() => []);
+    return Array.isArray(data) ? data : [];
+  }
+
   // ---------- 共用：本課程的所有公告（含分頁）與附件 ----------
   async function fetchCourseBulletins(cid) {
     const first = await fetchDoc(`/course/bulletin/${cid}`);
@@ -1149,6 +1279,8 @@
     .type { color: var(--sub); }
     .badge { font-size: 12px; }
     .badge.todo { color: var(--red); } .badge.done { color: var(--green); }
+    .cal { margin-top: 3px; border: none; background: none; padding: 0; color: var(--link); font-size: 11.5px; cursor: pointer; }
+    .cal:hover { text-decoration: underline; }
     a.title { text-decoration: none; display: block; }
     a.title:hover { text-decoration: underline; }
     .iwhen { text-align: right; white-space: nowrap; font-size: 12px; color: var(--sub); }
