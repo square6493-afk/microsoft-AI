@@ -1,4 +1,4 @@
-// options.js — 設定頁：模式、AI 服務、提醒。
+// options.js — 設定頁：模式、AI 服務、下載、提醒。
 // 設定存在 chrome.storage.local 的 settings，金鑰只留在使用者自己的瀏覽器。
 "use strict";
 // 對應設定頁上同名 id 的輸入欄位
@@ -13,6 +13,7 @@ const DEFAULTS = {
   model: "gpt-4o-mini",
   geminiModel: "gemini-3.6-flash",
   remindHours: 24,
+  autoFile: true,
 };
 const $ = (id) => document.getElementById(id);
 
@@ -35,6 +36,7 @@ async function load() {
   const { settings = {} } = await chrome.storage.local.get("settings");
   const s = { ...DEFAULTS, ...settings };
   $("demoMode").checked = s.demoMode;
+  $("autoFile").checked = s.autoFile !== false;
   FIELDS.forEach((f) => ($(f).value = s[f]));
   if (s.provider === "github") $("provider").value = "gemini";
   if (!$("geminiModel").value) $("geminiModel").value = DEFAULTS.geminiModel;
@@ -43,7 +45,7 @@ async function load() {
 
 // 讀取畫面上的值並儲存
 async function save() {
-  const s = { demoMode: $("demoMode").checked };
+  const s = { demoMode: $("demoMode").checked, autoFile: $("autoFile").checked };
   FIELDS.forEach((f) => (s[f] = $(f).value.trim()));
   s.remindHours = Math.min(168, Math.max(1, parseInt(s.remindHours, 10) || 24));
   await chrome.storage.local.set({ settings: s });

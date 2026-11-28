@@ -1,12 +1,13 @@
 // content.js — 在 ee-class 頁面右側加上「小幫手」側欄。
 //
 // 結構：
-//   1. 小工具與共用函式（設定、AI 呼叫）
+//   1. 小工具與共用函式（設定、AI 呼叫、下載、課程資料、公告附件）
 //   2. 側欄外框（Shadow DOM）、分頁切換
 //   3. DeadlinesView  期限：最近事件＋作業清單，到期提醒
-//   4. BulletinsView  公告：AI 摘要最新公告
-//   5. ChatView       AI 助教：根據目前頁面回答問題
-//   6. 示範資料與樣式（配色取自 ee-class）
+//   4. BulletinsView  公告：AI 摘要、依單元排列與附件下載
+//   5. MaterialsView  教材：最新教材／本頁／公告附件／整門課，智慧命名、分資料夾、PDF 拆頁
+//   6. ChatView       AI 助教：根據目前頁面回答問題
+//   7. 示範資料與樣式（配色取自 ee-class）
 (function () {
   "use strict";
   if (window.__eeaiLoaded) return;
@@ -83,6 +84,7 @@
   const tabs = [
     { id: "deadlines", label: "期限" },
     { id: "bulletins", label: "公告" },
+    { id: "materials", label: "教材" },
     { id: "chat", label: "AI 助教" },
   ];
   let current = "deadlines";
@@ -118,6 +120,7 @@
   const views = {
     deadlines: safeView(DeadlinesView, "期限"),
     bulletins: safeView(BulletinsView, "公告"),
+    materials: safeView(MaterialsView, "教材"),
     chat: safeView(ChatView, "AI 助教"),
   };
   Object.values(views).forEach((v) => body.append(v.el));
@@ -415,7 +418,8 @@
         "div",
         { class: "toolbar" },
         h("button", { class: "btn primary", onclick: () => run("latest") }, "摘要最新公告"),
-        h("button", { class: "btn", onclick: () => run("page") }, "只摘要本頁")
+        h("button", { class: "btn", onclick: () => run("page") }, "只摘要本頁"),
+        courseIdFromPage() ? h("button", { class: "btn", onclick: byUnit }, "本課公告依單元排列") : null
       ),
       status,
       out
@@ -488,6 +492,82 @@
       return [h("div", { class: "overall" }, h("b", {}, "一句話總結："), r.overall || ""), ...cards];
     }
 
+    // 本課程所有公告（含分頁），依單元分組，不需要 AI；並列出每則公告的附件
+    async function byUnit() {
+      const cid = courseIdFromPage();
+      out.replaceChildren(h("div", { class: "loading" }, "讀取本課公告中…"));
+      try {
+        const list = await fetchCourseBulletins(cid);
+        if (!list.length) throw new Error("這門課沒有讀到公告。");
+        const groups = P.groupByUnit(list, (b) => b.title, (b) => b.date);
+        const attBox = new Map();
+        const attStatus = h("div", { class: "muted small" }, "正在找公告附件…");
+        out.replaceChildren(
+          h("div", { class: "muted small" }, `共 ${list.length} 則公告，分成 ${groups.length} 組（點標題可開啟原文）`),
+          attStatus,
+          ...groups.map((g) =>
+            h(
+              "div",
+              { class: "ugroup" },
+              h("h4", { class: "group" }, `${g.label}（${g.items.length}）`),
+              ...g.items.map((b) => {
+                const tag = P.kindTag(b.title);
+                const box = h("div", { class: "atts" });
+                attBox.set(b, box);
+                return h(
+                  "div",
+                  { class: "uwrap" },
+                  h(
+                    "a",
+                    { class: "uitem", href: b.dataUrl, target: "_blank", rel: "noopener" },
+                    tag ? h("span", { class: "tag " + (TAGK[tag] || "") }, tag) : null,
+                    h("span", { class: "ut" }, b.title),
+                    h("span", { class: "muted small" }, b.date)
+                  ),
+                  box
+                );
+              })
+            )
+          )
+        );
+        let n = 0, files = 0;
+        const fallbackCourse = P.courseNameFromPage(document);
+        await fetchBulletinAttachments(list, (b, courseName) => {
+          n++;
+          attStatus.textContent = `正在找公告附件 ${n}/${list.length}`;
+          (b.attachments || []).forEach((f) => {
+            files++;
+            const item = attachmentItem(b, f, courseName || fallbackCourse, b.attachments.length, cid);
+            const st = h("span", { class: "mstate" });
+            const btn = h(
+              "button",
+              {
+                class: "btn tiny",
+                onclick: async () => {
+                  btn.disabled = true;
+                  try {
+                    await applyCourseFolders([item]);
+                    const note = await downloadOne(item, await currentSplitMode(), (t) => (st.textContent = t));
+                    st.textContent = "✓ 已下載" + note;
+                    st.className = "mstate ok";
+                  } catch (e) {
+                    st.textContent = "✗ " + e.message;
+                    st.className = "mstate bad";
+                    btn.disabled = false;
+                  }
+                },
+              },
+              "下載"
+            );
+            attBox.get(b).append(h("div", { class: "att" }, btn, h("span", { class: "aname" }, `${f.name}${f.size ? `　${f.size}` : ""}`), st));
+          });
+        });
+        attStatus.textContent = files ? `找到 ${files} 個公告附件，按「下載」會自動命名並存到課程資料夾。` : "這門課的公告沒有附件。";
+      } catch (e) {
+        out.replaceChildren(h("div", { class: "error" }, e.message));
+      }
+    }
+    const TAGK = { 考試: "t-exam", 練習: "t-hw", 投影片: "t-event", 解答: "t-grade", 成績: "t-grade", 座位表: "t-cancel" };
     async function run(mode) {
       out.replaceChildren(h("div", { class: "loading" }, "讀取公告中…"));
       status.textContent = "";
@@ -517,7 +597,397 @@
   }
 
 
-  // ================= 3. AI 助教 =================
+  // ================= 3. 教材下載＋智慧命名 =================
+  function MaterialsView() {
+    const status = h("div", { class: "muted small" });
+    const list = h("div", { class: "list" });
+    const selAll = h("input", { type: "checkbox", onchange: () => { items.forEach((x) => (x.checked = selAll.checked)); render(); } });
+    const dlBtn = h("button", { class: "btn primary", onclick: downloadSelected }, "下載所選");
+    const splitSel = h(
+      "select",
+      { class: "sel", title: "講義一頁好幾張投影片時，下載時自動拆成一張一頁", onchange: () => storage.set({ splitMode: splitSel.value }) },
+      h("option", { value: "auto" }, "PDF 一頁多張時自動拆開"),
+      h("option", { value: "off" }, "PDF：不拆頁"),
+      h("option", { value: "2x2" }, "PDF：強制 2×2（四合一）"),
+      h("option", { value: "3x2" }, "PDF：強制 3×2（六合一）"),
+      h("option", { value: "2x1" }, "PDF：強制上下兩張"),
+      h("option", { value: "1x2" }, "PDF：強制左右兩張")
+    );
+    storage.get("splitMode").then(({ splitMode }) => (splitSel.value = splitMode || "auto"));
+    let items = [];
+    const unitFolders = h("input", { type: "checkbox", checked: true, onchange: () => { storage.set({ matUnitFolders: unitFolders.checked }); render(); } });
+    storage.get("matUnitFolders").then(({ matUnitFolders }) => { if (matUnitFolders === false) { unitFolders.checked = false; if (items.length) render(); } });
+    const folderOf = (x) => (unitFolders.checked ? `${x.folder}/${P.unitFolder(x.title, x.section)}` : x.folder);
+    const unitSort = h("input", { type: "checkbox", checked: true, onchange: () => { storage.set({ matUnitSort: unitSort.checked }); render(); } });
+    storage.get("matUnitSort").then(({ matUnitSort }) => { if (matUnitSort === false) { unitSort.checked = false; if (items.length) render(); } });
+
+    const el = h(
+      "section",
+      {},
+      h("p", { class: "muted small" }, "下載後自動改名，依課程存到「下載／ee-class」裡。"),
+      h(
+        "div",
+        { class: "toolbar" },
+        h("button", { class: "btn primary", onclick: () => load("latest") }, "最新教材（全部課程）"),
+        h("button", { class: "btn", onclick: () => load("page") }, "掃描本頁"),
+        courseIdFromPage() ? h("button", { class: "btn", onclick: loadAttachments }, "本課公告附件") : null,
+        courseIdFromPage() ? h("button", { class: "btn", onclick: () => loadWholeCourse(true) }, "整門課下載") : null,
+        h("button", { class: "btn", onclick: aiRename, title: "用 AI 產生更清楚的檔名" }, "AI 命名")
+      ),
+      h(
+        "div",
+        { class: "toolbar" },
+        splitSel,
+        h("label", { class: "small check" }, unitSort, " 依單元排列"),
+        h("label", { class: "small check", title: "在課程資料夾裡再依「第08章」「第09章」…分子資料夾" }, unitFolders, " 依單元分資料夾")
+      ),
+      status,
+      list,
+      h(
+        "div",
+        { class: "dlbar" },
+        h("label", { class: "small check" }, selAll, " 全選"),
+        h("button", { class: "btn", title: "打開下載的 ee-class 資料夾", onclick: () => chrome.runtime.sendMessage({ type: "openFolder" }) }, "打開資料夾"),
+        dlBtn
+      )
+    );
+
+    async function init() {
+      const s = await settings();
+      if (s.demoMode) {
+        items = demoMaterials().map(withName);
+        status.textContent = "示範資料｜示範模式不會真的下載";
+        return render();
+      }
+      load(/\/(course|media)\//.test(location.pathname) ? "page" : "latest");
+    }
+
+    // 整門課：課程頁的教材＋所有公告附件，全部勾選，存到同一個課程資料夾
+    async function loadWholeCourse(checkAll = true) {
+      const cid = courseIdFromPage();
+      list.replaceChildren(h("div", { class: "loading" }, "讀取課程教材中…"));
+      try {
+        const courseDoc = await fetchDoc(`/course/${cid}`);
+        let courseName = P.courseNameFromPage(courseDoc) || P.courseNameFromPage(document);
+        const mats = P.extractMaterials(courseDoc, `${ORIGIN}/course/${cid}`, courseName).map((m) => withName({ ...m, courseId: m.courseId || cid }));
+        status.textContent = `教材 ${mats.length} 個，正在找公告附件…`;
+        const bl = await fetchCourseBulletins(cid);
+        const atts = [];
+        let n = 0;
+        const fromBulletin = await fetchBulletinAttachments(bl, (b, cn) => {
+          n++;
+          status.textContent = `教材 ${mats.length} 個，正在找公告附件 ${n}/${bl.length}…`;
+          (b.attachments || []).forEach((f) => atts.push(attachmentItem(b, f, courseName || cn, b.attachments.length, cid)));
+        });
+        if (!courseName && fromBulletin) mats.forEach((m) => Object.assign(m, withName({ ...m, course: fromBulletin })));
+        const seen = new Set();
+        items = [...mats, ...atts].filter((x) => (seen.has(x.url) ? false : seen.add(x.url)));
+        items.forEach((x) => (x.checked = !!checkAll));
+        await applyCourseFolders(items);
+        status.textContent = items.length
+          ? `這門課共 ${items.length} 個檔案（教材 ${mats.length}、公告附件 ${atts.length}）${checkAll ? "，已全選，按「下載所選」開始" : "，勾選後按「下載所選」"}`
+          : "";
+        if (!items.length) return list.replaceChildren(h("div", { class: "empty" }, "這門課沒有找到可下載的檔案。"));
+        render();
+      } catch (e) {
+        list.replaceChildren(h("div", { class: "error" }, "讀取失敗：" + e.message));
+      }
+    }
+
+    async function loadAttachments() {
+      const cid = courseIdFromPage();
+      list.replaceChildren(h("div", { class: "loading" }, "讀取本課公告中…"));
+      try {
+        const bl = await fetchCourseBulletins(cid);
+        const found = [];
+        let n = 0;
+        const fallbackCourse = P.courseNameFromPage(document);
+        await fetchBulletinAttachments(bl, (b, courseName) => {
+          n++;
+          status.textContent = `正在找公告附件 ${n}/${bl.length}…`;
+          (b.attachments || []).forEach((f) => found.push(attachmentItem(b, f, courseName || fallbackCourse, b.attachments.length, cid)));
+        });
+        items = found;
+        await applyCourseFolders(items);
+        status.textContent = items.length ? `找到 ${items.length} 個公告附件（本課）` : "";
+        if (!items.length) return list.replaceChildren(h("div", { class: "empty" }, "這門課的公告沒有附件。"));
+        render();
+      } catch (e) {
+        list.replaceChildren(h("div", { class: "error" }, "讀取失敗：" + e.message));
+      }
+    }
+
+    function withName(m) {
+      const n = P.smartName(m);
+      return { ...m, folder: n.folder, name: n.base, checked: false, state: "" };
+    }
+
+    async function load(mode) {
+      const s = await settings();
+      if (s.demoMode) return init();
+      list.replaceChildren(h("div", { class: "loading" }, "讀取教材中…"));
+      try {
+        let found;
+        if (mode === "latest") {
+          const doc = await fetchDoc("/dashboard/latestMaterial");
+          found = P.extractMaterials(doc, ORIGIN);
+        } else {
+          found = P.extractMaterials(document, location.href, P.courseNameFromPage(document));
+          const pcid = courseIdFromPage();
+          found.forEach((m) => (m.courseId = m.courseId || pcid));
+        }
+        items = found.map(withName);
+        status.textContent = "讀取課程資料（學年、課號）…";
+        await applyCourseFolders(items);
+        status.textContent = items.length
+          ? `找到 ${items.length} 個教材${mode === "latest" ? "（最新教材）" : "（本頁）"}`
+          : "";
+        if (!items.length) {
+          list.replaceChildren(
+            h("div", { class: "empty" }, mode === "latest" ? "最新教材中沒有找到檔案。可以打開某門課的教材頁，再按「掃描本頁」。" : "本頁沒有找到教材連結。")
+          );
+          return;
+        }
+        render();
+      } catch (e) {
+        list.replaceChildren(h("div", { class: "error" }, "讀取失敗：" + e.message));
+      }
+    }
+
+    function render() {
+      const n = items.filter((x) => x.checked).length;
+      dlBtn.textContent = n ? `下載所選（${n}）` : "下載所選";
+      dlBtn.disabled = !n;
+      const card = (x) => {
+          const cb = h("input", { type: "checkbox", checked: x.checked, onchange: () => { x.checked = cb.checked; render(); } });
+          const nameInput = h("input", { class: "fname", value: x.name, oninput: () => (x.name = nameInput.value) });
+          return h(
+            "div",
+            { class: "mat" + (x.checked ? " on" : "") },
+            h(
+              "div",
+              { class: "row" },
+              h("label", { class: "mtitle" }, cb, " ", x.title),
+              x.state ? h("span", { class: "mstate " + (x.state.startsWith("✓") ? "ok" : x.state.startsWith("✗") ? "bad" : "") }, x.state) : null
+            ),
+            h("div", { class: "muted small" }, [x.course, x.date].filter(Boolean).join("　")),
+            h("div", { class: "fnrow" }, h("span", { class: "folder", title: "下載／" + folderOf(x) }, folderOf(x).replace("ee-class/", "") + " / "), nameInput)
+          );
+      };
+      if (!unitSort.checked) return list.replaceChildren(...items.map(card));
+      // 依單元排序：先分課程，再依單元分組
+      const byCourse = new Map();
+      items.forEach((x) => {
+        const k = x.course || "";
+        if (!byCourse.has(k)) byCourse.set(k, []);
+        byCourse.get(k).push(x);
+      });
+      const frag = [];
+      byCourse.forEach((arr, course) => {
+        if (byCourse.size > 1) frag.push(h("h4", { class: "cgroup" }, course || "未分類"));
+        P.groupByUnit(arr, (x) => (P.unitOf(x.title) ? x.title : x.section || x.title), (x) => x.date).forEach((g) => {
+          frag.push(h("h4", { class: "group" }, `${g.label}（${g.items.length}）`));
+          g.items.sort((a, b) => a.title.localeCompare(b.title, "zh-Hant", { numeric: true })).forEach((x) => frag.push(card(x)));
+        });
+      });
+      list.replaceChildren(...frag);
+    }
+
+    async function downloadSelected() {
+      const s = await settings();
+      const sel = items.filter((x) => x.checked);
+      for (let i = 0; i < sel.length; i++) {
+        const x = sel[i];
+        status.textContent = `下載中 ${i + 1}/${sel.length}…`;
+        x.state = "下載中…";
+        render();
+        try {
+          if (s.demoMode) {
+            await sleep(400);
+            x.state = "✓ 示範（未實際下載）";
+          } else {
+            const note = await downloadOne({ ...x, folder: folderOf(x) }, splitSel.value, (t) => {
+              x.state = t;
+              render();
+            });
+            x.state = "✓ 已下載" + note;
+          }
+        } catch (e) {
+          x.state = "✗ " + e.message;
+        }
+        x.checked = false;
+        render();
+        await sleep(500);
+      }
+      status.textContent = `完成：${sel.filter((x) => x.state.startsWith("✓")).length}/${sel.length} 個檔案`;
+    }
+
+    async function aiRename() {
+      const st = await aiStatus();
+      if (!st.demo && !st.ready) return list.prepend(needKeyBox("「AI 命名」"));
+      const target = items.some((x) => x.checked) ? items.filter((x) => x.checked) : items;
+      if (!target.length) return;
+      status.textContent = `AI 正在命名 ${target.length} 個檔案…`;
+      try {
+        const r = await askAI("nameFiles", {
+          items: target.map((x) => ({ course: x.course, title: x.title, date: x.date, suggest: x.name })),
+        });
+        (r.names || []).forEach((n, i) => target[i] && n && (target[i].name = P.safeName(n)));
+        status.textContent = "已用 AI 改好檔名，還可以手動修改。";
+        render();
+      } catch (e) {
+        status.textContent = "";
+        list.prepend(h("div", { class: "error" }, e.message));
+      }
+    }
+
+    return { el, init };
+  }
+
+  // ---------- 共用：下載一個檔案（智慧命名＋課程資料夾＋PDF 拆頁） ----------
+  // x: { url, direct, folder, name }；mode: auto | off | 2x2 | 3x2 | 2x1 | 1x2；回傳附註文字
+  async function downloadOne(x, mode, setState) {
+    setState = setState || (() => {});
+    const url = x.direct ? x.url : P.findDownloadLink(await fetchDoc(x.url), x.url);
+    if (!url) throw new Error("沒有可下載的檔案（可能是外部連結或影片，請點開教材手動查看）");
+    let ext = "";
+    try {
+      const head = await fetch(url, { method: "HEAD", credentials: "include" });
+      if (/text\/html/i.test(head.headers.get("content-type") || "")) throw new Error("連結是網頁不是檔案（可能是外部連結，請點開教材手動查看）");
+      ext = P.extFromHeaders(head.headers.get("content-disposition"), head.headers.get("content-type"), head.url);
+    } catch (e) {
+      if (/網頁不是檔案/.test(e.message)) throw e;
+    }
+    if (!ext && x.fileName) ext = (x.fileName.match(/\.[A-Za-z0-9]{1,6}$/) || [""])[0].toLowerCase();
+    let dlUrl = url, note = "";
+    if (ext === ".pdf" && mode !== "off") {
+      setState("下載中…");
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) throw new Error(`下載失敗（${res.status}）`);
+      let bytes = new Uint8Array(await res.arrayBuffer());
+      try {
+        setState("檢查排版中…");
+        await loadPdfLibs();
+        const g = mode === "auto" ? await window.EESplit.detectGrid(bytes) : { rows: +mode[0], cols: +mode[2] };
+        if (g.rows * g.cols > 1) {
+          setState(`拆頁中（${g.rows}×${g.cols}）…`);
+          bytes = await window.EESplit.splitPdf(bytes, g.rows, g.cols, "horizontal");
+          note = `，已拆成一張一頁（${g.rows}×${g.cols}）`;
+        }
+      } catch (e) {
+        console.warn("[ee-class AI] 拆頁失敗，改存原檔", e);
+        note = "（拆頁失敗，已存原檔）";
+      }
+      dlUrl = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+      setTimeout(() => URL.revokeObjectURL(dlUrl), 120000);
+    }
+    const r = await new Promise((res) =>
+      chrome.runtime.sendMessage({ type: "download", url: dlUrl, folder: x.folder, base: P.safeName(x.name), ext }, res)
+    );
+    if (!r || !r.ok) throw new Error((r && r.error) || "下載失敗");
+    return note;
+  }
+
+  // ---------- 共用：課程基本資料（學年學期、課號），快取在瀏覽器 ----------
+  const metaMem = {};
+  async function getCourseMeta(cid) {
+    if (!cid) return null;
+    if (metaMem[cid]) return metaMem[cid];
+    const { courseMeta = {} } = await storage.get("courseMeta");
+    if (courseMeta[cid] && courseMeta[cid].code) return (metaMem[cid] = courseMeta[cid]);
+    try {
+      const courseDoc = await fetchDoc(`/course/${cid}`);
+      const infoA = [...courseDoc.querySelectorAll("a[href]")].find((a) => /課程資訊/.test(a.textContent));
+      const infoDoc = await fetchDoc(infoA ? infoA.getAttribute("href") : `/course/info/${cid}`).catch(() => null);
+      const meta = P.courseMetaFromPages(courseDoc, infoDoc);
+      metaMem[cid] = meta;
+      courseMeta[cid] = meta;
+      await storage.set({ courseMeta });
+      return meta;
+    } catch (e) {
+      return null;
+    }
+  }
+  // 把清單裡每個檔案的課程資料夾改成「113-2_MT1032A_會計學」
+  async function applyCourseFolders(list) {
+    const ids = [...new Set(list.map((x) => x.courseId).filter(Boolean))];
+    for (const id of ids) await getCourseMeta(id);
+    list.forEach((x) => {
+      const meta = x.courseId ? metaMem[x.courseId] : null;
+      x.folder = "ee-class/" + P.courseFolder(meta, x.course);
+    });
+  }
+
+  // ---------- 共用：本課程的所有公告（含分頁）與附件 ----------
+  async function fetchCourseBulletins(cid) {
+    const first = await fetchDoc(`/course/bulletin/${cid}`);
+    let list = P.extractBulletinList(first, ORIGIN);
+    const pages = [...new Set([...first.querySelectorAll('.pagination a[href*="page="]')].map((a) => new URL(a.getAttribute("href"), ORIGIN).href))].slice(0, 9);
+    for (const u of pages) {
+      await sleep(200);
+      list = list.concat(P.extractBulletinList(await fetchDoc(u), ORIGIN));
+    }
+    const seen = new Set();
+    return list.filter((b) => (seen.has(b.dataUrl) ? false : seen.add(b.dataUrl)));
+  }
+  // 讀每則公告內文找附件（/filedownload/…），onEach(公告, 附件[]) 逐則回報
+  async function fetchBulletinAttachments(list, onEach) {
+    let courseName = "";
+    for (const b of list) {
+      try {
+        const doc = await fetchDoc(b.dataUrl);
+        if (!courseName) courseName = P.courseNameFromBulletin(doc);
+        b.attachments = P.extractAttachments(doc, b.dataUrl);
+      } catch (e) {
+        b.attachments = [];
+      }
+      onEach && onEach(b, courseName);
+      await sleep(150);
+    }
+    return courseName;
+  }
+  // 公告附件 → 下載項目（檔名用公告標題＋日期；一則公告多個附件時再加上原檔名）
+  function attachmentItem(b, f, courseName, count, courseId) {
+    const fileBase = f.name.replace(/\.[A-Za-z0-9]{1,6}$/, "");
+    const m = {
+      title: count > 1 ? `${b.title} ${fileBase}` : b.title,
+      course: courseName || "",
+      date: /^\d{4}-\d{2}-\d{2}$/.test(b.date) ? b.date : "",
+      url: f.url,
+      direct: true,
+      fileName: f.name,
+      courseId: courseId || "",
+    };
+    const n = P.smartName(m);
+    return { ...m, folder: n.folder, name: n.base, checked: false, state: "" };
+  }
+  async function currentSplitMode() {
+    const { splitMode } = await storage.get("splitMode");
+    return splitMode || "auto";
+  }
+
+  let pdfLibsReady = null;
+  function loadPdfLibs() {
+    if (window.EESplit && window.PDFLib && window.pdfjsLib) return Promise.resolve();
+    if (!pdfLibsReady)
+      pdfLibsReady = new Promise((resolve, reject) =>
+        chrome.runtime.sendMessage({ type: "loadPdfLibs" }, (r) =>
+          r && r.ok ? resolve() : ((pdfLibsReady = null), reject(new Error((r && r.error) || "PDF 工具載入失敗")))
+        )
+      );
+    return pdfLibsReady;
+  }
+
+  function demoMaterials() {
+    return [
+      { title: "第5週 Lecture 05 資料倉儲架構.pdf", course: "資料倉儲與商業智慧 Data Warehouse & Business Intelligence", date: "2026-11-20" },
+      { title: "Ch3 Interest Rates 上課講義", course: "金融機構與市場 Financial Institutions and Markets", date: "2026-11-18" },
+      { title: "期末專題說明與評分標準", course: "機器學習概論 Introduction to machine learning", date: "2026-11-15" },
+      { title: "W10 選擇權定價 Black-Scholes", course: "期貨與選擇權 Futures and Options", date: "2026-11-12" },
+    ].map((m) => ({ ...m, url: "#", direct: true }));
+  }
+
+  // ================= 4. AI 助教 =================
   function ChatView() {
     const log = h("div", { class: "chatlog" });
     const input = h("textarea", {
@@ -705,6 +1175,28 @@
     .imp { font-size: 12px; color: var(--sub); }
     .imp-high .imp { color: var(--red); }
     .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font-size: 12.5px; }
+    .ugroup { margin-bottom: 2px; }
+    .uitem { display: flex; gap: 8px; align-items: baseline; text-decoration: none; color: inherit; padding: 6px 2px; border-bottom: 1px solid var(--line); }
+    .uitem:hover { background: var(--tint); }
+    .uitem .ut { flex: 1; color: var(--link); }
+    .atts { padding: 2px 0 4px 14px; border-bottom: 1px solid var(--line); }
+    .atts:empty { display: none; }
+    .att { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 2px 0; }
+    .aname { flex: 1; color: #555; word-break: break-all; }
+
+    /* 教材 */
+    .cgroup { margin: 18px 0 0; font-size: 13.5px; color: var(--ink); }
+    .mat { padding: 7px 2px 8px; border-bottom: 1px solid var(--line); }
+    .mat.on { background: #fbf8f3; }
+    .mat .row { display: flex; gap: 8px; align-items: baseline; }
+    .mtitle { flex: 1; cursor: pointer; line-height: 1.4; }
+    .mstate { font-size: 12px; color: var(--sub); white-space: nowrap; } .mstate.ok { color: var(--green); } .mstate.bad { color: var(--red); white-space: normal; }
+    .fnrow { display: flex; align-items: center; gap: 4px; margin-top: 4px; padding-left: 20px; }
+    .folder { font-size: 11.5px; color: var(--sub); white-space: nowrap; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+    .fname { flex: 1; min-width: 0; font-size: 12px; border: 1px solid var(--line); border-radius: 2px; padding: 2px 5px; color: var(--ink); background: #fff; }
+    .fname:focus { border-color: var(--brand); outline: none; }
+    .mat .muted.small { padding-left: 20px; }
+    .dlbar { position: sticky; bottom: -20px; background: var(--bg); display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 8px 0 10px; border-top: 1px solid #cfc9c2; margin-top: 6px; }
 
     /* AI 助教 */
     .chat { display: flex; flex-direction: column; padding: 0; }

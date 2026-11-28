@@ -1,5 +1,6 @@
 // background.js — 擴充功能的背景服務（Service Worker）。
 //   • 呼叫 AI 服務（Azure OpenAI／Google Gemini／OpenAI，皆為 OpenAI 相容的 chat/completions）
+//   • 下載改名：插件發起的下載套用智慧命名；使用者自己點的 ee-class 下載存到課程資料夾
 //   • 到期提醒（chrome.alarms 每 30 分鐘檢查一次）
 //   • 示範模式的假資料（不需要金鑰，方便簡報展示）
 "use strict";
@@ -15,6 +16,7 @@ const DEFAULTS = {
   model: "gpt-4o-mini",
   geminiModel: "gemini-3.6-flash",
   remindHours: 24,
+  autoFile: true,
 };
 
 async function getSettings() {
@@ -77,6 +79,18 @@ const PROMPTS = {
         "。沒有寫時間的截止日請填 23:59。找不到就回傳空陣列。",
     },
     { role: "user", content: `頁面標題：${p.title}\n\n頁面內容：\n${p.text}` },
+  ],
+  nameFiles: (p) => [
+    {
+      role: "system",
+      content:
+        "你是幫大學生整理課程教材檔名的助手。根據每個教材的課程、標題、日期，產生清楚好找的檔名（不含副檔名）。規則：" +
+        "1) 格式「YYYYMMDD_週次或章節_主題」，沒有日期或週次就省略該段；週次用 W05、章節用 Ch03、講次用 L02。" +
+        "2) 主題用繁體中文或原文關鍵字，去掉「上傳」「教材」「檔案」「附件」等贅字，15 字以內。" +
+        "3) 不可含有 \\ / : * ? \" < > | 字元。只能根據提供的資訊，不要編造內容。" +
+        '回傳 JSON：{"names":["檔名1","檔名2",...]}，順序與輸入相同。',
+    },
+    { role: "user", content: JSON.stringify(p.items) },
   ],
   chat: (p) => [
     {
@@ -228,6 +242,9 @@ function demoAI(task, p) {
         ],
       };
     }
+    if (task === "nameFiles") {
+      return { names: p.items.map((x) => (x.suggest || x.title) + "（AI）") };
+    }
     if (task === "extractDeadlines") {
       const d = new Date(Date.now() + 5 * 864e5);
       const pad = (n) => String(n).padStart(2, "0");
@@ -262,6 +279,49 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
     return true; // 非同步回應
+  }
+  if (msg.type === "autofilePending") {
+    autoMap.set(msg.url, { folder: "", waiters: [], t: Date.now() });
+    return;
+  }
+  if (msg.type === "autofile" || msg.type === "autofileCancel") {
+    const e = autoMap.get(msg.url) || { waiters: [] };
+    e.folder = msg.type === "autofile" ? msg.folder : "";
+    e.cancelled = msg.type === "autofileCancel";
+    e.done = true;
+    autoMap.set(msg.url, e);
+    e.waiters.splice(0).forEach((fn) => fn());
+    return;
+  }
+  if (msg.type === "openFolder") {
+    // 打開最近一個 ee-class 下載檔所在的資料夾（並選取該檔）；還沒下載過就打開「下載」資料夾
+    chrome.downloads
+      .search({ filenameRegex: "ee-class", orderBy: ["-startTime"], limit: 20 })
+      .then((list) => {
+        const d = list.find((x) => x.state === "complete" && x.exists !== false);
+        if (d) chrome.downloads.show(d.id);
+        else chrome.downloads.showDefaultFolder();
+        sendResponse({ ok: true, found: !!d });
+      })
+      .catch((e) => sendResponse({ ok: false, error: e.message }));
+    return true;
+  }
+  if (msg.type === "loadPdfLibs") {
+    // 需要拆頁時才載入 PDF 工具（約 2MB），平常不影響 ee-class 速度
+    chrome.scripting
+      .executeScript({
+        target: { tabId: sender.tab.id, frameIds: [sender.frameId || 0] },
+        files: ["lib/pdf.worker.min.js", "lib/pdf.min.js", "lib/pdf-lib.min.js", "split.js"],
+      })
+      .then(() => sendResponse({ ok: true }))
+      .catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
+    return true;
+  }
+  if (msg.type === "download") {
+    startDownload(msg)
+      .then((id) => sendResponse({ ok: true, id }))
+      .catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
+    return true;
   }
   if (msg.type === "aiStatus") {
     getSettings().then((s) =>
@@ -314,3 +374,80 @@ chrome.notifications.onClicked.addListener((id) => {
   chrome.notifications.clear(id);
 });
 
+// ---------- 教材下載＋智慧命名 ----------
+// 先記下「這個網址要存成什麼名字」，等瀏覽器知道伺服器給的副檔名後再改名。
+const pendingNames = new Map();
+
+async function startDownload({ url, folder, base, ext }) {
+  pendingNames.set(url, { folder, base, ext, t: Date.now() });
+  try {
+    return await chrome.downloads.download({ url, conflictAction: "uniquify", saveAs: false });
+  } catch (e) {
+    pendingNames.delete(url);
+    throw e;
+  }
+}
+
+// 使用者自己點的下載：autofile.js 會先送「待處理」，再補上課程資料夾
+const autoMap = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of autoMap) if (now - v.t > 120000) autoMap.delete(k);
+  for (const [k, v] of pendingNames) if (now - v.t > 300000) pendingNames.delete(k);
+}, 60000);
+
+const origName = (item) => (item.filename || "").split(/[\\/]/).pop();
+
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  // 1) 插件自己發起的下載：智慧命名
+  const want = pendingNames.get(item.url) || pendingNames.get(item.finalUrl);
+  if (want) {
+    pendingNames.delete(item.url);
+    pendingNames.delete(item.finalUrl);
+    const orig = origName(item);
+    let ext = want.ext || (orig.match(/\.[A-Za-z0-9]{1,6}$/) || [""])[0];
+    if (!ext && /pdf/.test(item.mime)) ext = ".pdf";
+    const base = want.base.replace(/[\\/:*?"<>|]/g, " ").trim() || orig.replace(/\.[^.]+$/, "");
+    const name = base.toLowerCase().endsWith(ext.toLowerCase()) ? base : base + ext;
+    suggest({ filename: `${want.folder}/${name}`, conflictAction: "uniquify" });
+    return;
+  }
+  // 2) 使用者在 ee-class 上自己點的下載：放進課程資料夾、保留原檔名
+  const auto = autoMap.get(item.url) || autoMap.get(item.finalUrl);
+  if (auto) {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      autoMap.delete(item.url);
+      autoMap.delete(item.finalUrl);
+      const name = origName(item).replace(/[\\/:*?"<>|]/g, " ").trim();
+      if (auto.folder && name) suggest({ filename: `${auto.folder}/${name}`, conflictAction: "uniquify" });
+      else suggest();
+    };
+    if (auto.done) {
+      finish();
+      return;
+    }
+    auto.waiters.push(finish);
+    setTimeout(finish, 3000); // 課程資料沒及時回來就照原本方式下載，不會卡住
+    return true;
+  }
+  // 3) 其他 ee-class 下載（沒有攔到點擊）：從來源頁面判斷課程，用已快取的課程資料
+  if (/^https:\/\/ncueeclass\.ncu\.edu\.tw\/filedownload\//.test(item.url)) {
+    const m = (item.referrer || "").match(/\/course\/(?:bulletin\/)?(\d+)/);
+    if (!m) return;
+    chrome.storage.local.get(["courseMeta", "settings"]).then(({ courseMeta = {}, settings = {} }) => {
+      const meta = courseMeta[m[1]];
+      const name = origName(item);
+      if (settings.autoFile === false || !meta || !meta.code || !name) return suggest();
+      const yr = meta.year ? `${meta.year}${meta.sem ? "-" + meta.sem : ""}` : "";
+      let nm = (meta.name || "").replace(/[*＊]/g, "");
+      const mm = nm.match(/^([^A-Za-z]+?)\s+[A-Za-z]/);
+      if (mm && /[\u4e00-\u9fff]/.test(mm[1])) nm = mm[1];
+      const folder = "ee-class/" + [yr, meta.code, nm].filter(Boolean).join("_").replace(/[\\/:*?"<>|]/g, " ").trim();
+      suggest({ filename: `${folder}/${name}`, conflictAction: "uniquify" });
+    });
+    return true;
+  }
+});

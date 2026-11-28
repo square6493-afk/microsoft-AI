@@ -232,6 +232,91 @@
     return clean(el.textContent);
   }
 
+  // ---------- 教材下載 ----------
+  const FILE_EXT_RE = /\.(pdf|pptx?|docx?|xlsx?|zip|rar|7z|txt|csv|ipynb|py|r|java|cpp?|h|mp4|mp3|m4a|png|jpe?g|gif)$/i;
+  const DL_HINT_RE = /download|attach|getfile|readfile|read_attach|\/file\/|\/files\/|\/sys\/res\//i;
+
+  function isDownloadHref(href, base) {
+    const p = pathOf(href, base);
+    return FILE_EXT_RE.test(p) || DL_HINT_RE.test(href || "");
+  }
+  function isMaterialHref(href, base) {
+    const p = pathOf(href, base);
+    return /^\/media\/[a-z]+\/\d+/i.test(p) || /\/course\/material/i.test(p) || isDownloadHref(href, base);
+  }
+
+  // 從列表頁（最新教材、課程教材頁或任何頁面）找出教材連結
+  // 中央 ee-class 實測：課程頁教材是 li.xtree-node，連結 /media/doc/<id>；
+  // 同列還有 href="#" 的「閱讀時間」連結（不能當課程名）；左側選單的「上課教材」不是教材。
+  const NAV_SEL = "nav, .nav, aside, .sidebar, .navbar, .fs-sidebar, [class*='sidebar'], [class*='menu']";
+  const isRealHref = (h) => h && !/^(#|javascript:)/i.test(h.trim());
+  const pad2 = (n) => String(n).padStart(2, "0");
+
+  function rowDate(text, now) {
+    now = now || new Date();
+    let m = text.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    if (m) return `${m[1]}-${pad2(m[2])}-${pad2(m[3])}`;
+    m = text.match(/(?<![\d:])(\d{1,2})-(\d{1,2})(?![\d:])/); // 「11-22」沒寫年份
+    if (m && +m[1] >= 1 && +m[1] <= 12 && +m[2] >= 1 && +m[2] <= 31) {
+      let y = now.getFullYear();
+      if (new Date(y, +m[1] - 1, +m[2]) - now > 31 * 864e5) y -= 1; // 未來超過一個月 → 去年
+      return `${y}-${pad2(m[1])}-${pad2(m[2])}`;
+    }
+    return "";
+  }
+
+  // 課程頁的章節標題：「2. Chapter 1 The Crucial Role…」→ { "2": "Chapter 1 The Crucial Role…" }
+  function sectionHeadings(doc) {
+    const map = {};
+    doc.querySelectorAll("li.xtree-node, .xtree-node").forEach((li) => {
+      const head = li.querySelector(":scope > .header, :scope > div") || li;
+      const t = clean(head.textContent);
+      const m = t.match(/(?:^|\s)(\d+)\.\s+(?!\d)(.+?)(?:\s+期限.*)?$/);
+      if (m && !/(?:^|\s)\d+\.\d+\s/.test(t) && !map[m[1]]) map[m[1]] = m[2].slice(0, 80);
+    });
+    return map;
+  }
+
+  // 從列表頁（最新教材、課程頁或任何頁面）找出教材連結
+  function extractMaterials(doc, base, ctxCourse) {
+    const seen = new Map();
+    const sections = sectionHeadings(doc);
+    doc.querySelectorAll("a[href]").forEach((a) => {
+      const href = a.getAttribute("href");
+      if (!isRealHref(href) || !isMaterialHref(href, base)) return;
+      if (a.closest(NAV_SEL)) return; // 左側選單
+      const p = pathOf(href, base);
+      if (/\/course\/material/i.test(p) && !/\/course\/material\/[^/]+\/\d+/.test(p) && /\(\d+\)\s*$/.test(clean(a.textContent))) return;
+      const url = absUrl(href, base);
+      if (seen.has(url)) return;
+      const row = a.closest("tr, li, .list-group-item, .card") || a.parentElement;
+      const titleEl = a.querySelector("[title]");
+      const title = clean((titleEl && titleEl.getAttribute("title")) || a.getAttribute("title") || a.textContent);
+      if (!title || title.length < 2 || /^\d{1,3}(:\d{2}){1,2}$/.test(title)) return;
+      const courseA =
+        row &&
+        [...row.querySelectorAll("a[href]")].find(
+          (x) =>
+            isRealHref(x.getAttribute("href")) &&
+            /^\/course\/\d+\/?$/.test(pathOf(x.getAttribute("href"), base)) &&
+            /[\u4e00-\u9fffA-Za-z]/.test(x.textContent)
+        );
+      const rowText = row ? clean(row.textContent) : "";
+      const sec = rowText.match(/(?:^|\s)(\d+)\.\d+\s/);
+      const cidM = courseA && pathOf(courseA.getAttribute("href"), base).match(/^\/course\/(\d+)/);
+      seen.set(url, {
+        courseId: cidM ? cidM[1] : "",
+        section: sec && sections[sec[1]] ? sections[sec[1]] : "",
+        title,
+        course: courseA ? clean(courseA.textContent) : ctxCourse || "",
+        date: rowDate(rowText.replace(/\d{1,3}:\d{2}:\d{2}/g, " ")),
+        url,
+        direct: isDownloadHref(href, base),
+      });
+    });
+    return [...seen.values()];
+  }
+
   // 課程名稱：麵包屑裡「我的首頁」之後、功能名稱（公告、教材…）之前的那一項
   const SECTION_RE = /^(公告|課程活動|上課教材|教材|行事曆|課程資訊|討論區|作業|測驗|問卷|互評|即時回饋|小組專區|出缺勤|成績計算|成績|筆記)$/;
   function courseNameFromPage(doc) {
@@ -243,7 +328,94 @@
     const head = doc.querySelector(".fs-course-name, .course-name, .navbar .course-title");
     return head ? clean(head.textContent) : "";
   }
-  // 課程名稱縮短（期限清單顯示用）
+  // 公告內文頁裡的課程連結文字是「, 會計學 Accounting」
+  function courseNameFromBulletin(doc) {
+    const a = doc.querySelector('a[href^="/course/"]');
+    return a ? clean(a.textContent).replace(/^[,，、\s]+/, "") : "";
+  }
+  // 課程基本資料：課程頁橫幅「會計學 Accounting (MT1032A)」＋課程資訊頁「學期 1132」→ 113 學年第 2 學期
+  function courseMetaFromPages(courseDoc, infoDoc) {
+    const banner = clean((courseDoc && courseDoc.querySelector(".fs-banner-title")) ? courseDoc.querySelector(".fs-banner-title").textContent : "");
+    let code = (banner.match(/\(([A-Za-z0-9-]{4,12})\)\s*$/) || [])[1] || "";
+    let name = banner.replace(/\s*\([A-Za-z0-9-]{4,12}\)\s*$/, "");
+    const info = infoDoc ? clean(infoDoc.body.textContent) : "";
+    if (!code) code = (info.match(/課程代碼\s*([A-Za-z0-9-]{4,12})/) || [])[1] || "";
+    if (!name) name = (info.match(/課程名稱\s*(.+?)\s*學分/) || [])[1] || "";
+    const sem = info.match(/學期\s*(\d{2,3})([123])(?!\d)/) || info.match(/(\d{2,3})\s*學年度?\s*第?\s*([123一二三])\s*學期/);
+    const semNo = sem ? ({ 一: "1", 二: "2", 三: "3" }[sem[2]] || sem[2]) : "";
+    return { code, name, year: sem ? sem[1] : "", sem: semNo };
+  }
+  // 課程資料夾：113-2_MT1032A_會計學（缺哪一段就省略）
+  function courseFolder(meta, fallbackName) {
+    const nm = shortCourse((meta && meta.name) || fallbackName || "");
+    if (!meta) return nm;
+    const yr = meta.year ? `${meta.year}${meta.sem ? "-" + meta.sem : ""}` : "";
+    return safeName([yr, meta.code, nm].filter(Boolean).join("_")) || nm;
+  }
+
+  // 公告附件：<a href="/filedownload/…">ch14_5Ecustom中文版.pdf (6.3 MB)</a>
+  function extractAttachments(doc, base) {
+    const seen = new Set();
+    return [...doc.querySelectorAll('a[href*="/filedownload/"], a[href*="download"]')]
+      .map((a) => {
+        const text = clean(a.textContent);
+        const m = text.match(/^(.*?)\s*\(([\d.]+\s*[KMG]?B)\)\s*$/i);
+        return { name: (m ? m[1] : text) || "附件", size: m ? m[2] : "", url: absUrl(a.getAttribute("href"), base) };
+      })
+      .filter((f) => f.url && !seen.has(f.url) && seen.add(f.url));
+  }
+
+  // 在教材檢視頁中找出真正的下載網址（按分數挑最像的）
+  function findDownloadLink(doc, base) {
+    const cands = [];
+    doc.querySelectorAll("a[href], [data-url], [data-href], iframe[src], embed[src], object[data], source[src]").forEach((el) => {
+      const u = el.getAttribute("href") || el.getAttribute("data-url") || el.getAttribute("data-href") || el.getAttribute("src") || el.getAttribute("data");
+      if (!u || u.startsWith("javascript") || u === "#") return;
+      let score = 0;
+      if (el.hasAttribute("download")) score += 5;
+      if (DL_HINT_RE.test(u)) score += 4;
+      if (/\/filedownload\//i.test(u)) score += 3; // 中央 ee-class 的下載網址
+      if (FILE_EXT_RE.test(pathOf(u, base))) score += 3;
+      if (/下載|download/i.test(el.textContent || el.getAttribute("title") || "")) score += 3;
+      if (/^(iframe|embed|object|source)$/i.test(el.tagName) && score > 0) score += 1;
+      if (score > 0) cands.push({ url: absUrl(u, base), score });
+    });
+    cands.sort((a, b) => b.score - a.score);
+    return cands.length ? cands[0].url : "";
+  }
+
+  // 從回應標頭判斷副檔名（Content-Disposition 檔名優先，其次 Content-Type）
+  const MIME_EXT = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "text/plain": ".txt",
+    "video/mp4": ".mp4",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+  };
+  function extFromHeaders(disposition, type, url) {
+    let name = "";
+    const star = /filename\*=(?:UTF-8'')?([^;]+)/i.exec(disposition || "");
+    const plain = /filename="?([^";]+)"?/i.exec(disposition || "");
+    try {
+      name = star ? decodeURIComponent(star[1].replace(/"/g, "")) : plain ? plain[1] : "";
+    } catch (e) {
+      name = plain ? plain[1] : "";
+    }
+    const m = name.match(/\.[A-Za-z0-9]{1,6}$/) || pathOf(url || "", "https://x/").match(FILE_EXT_RE);
+    if (m) return m[0].startsWith(".") ? m[0].toLowerCase() : "." + m[1].toLowerCase();
+    const t = (type || "").split(";")[0].trim().toLowerCase();
+    return MIME_EXT[t] || "";
+  }
+
+  // 智慧命名（規則版；有 AI 金鑰時可再用 AI 改得更好）
   function shortCourse(name) {
     let s = clean(name).replace(/[*＊]/g, "");
     const m = s.match(/^([^A-Za-z]+?)\s+[A-Za-z]/); // 「資料倉儲與商業智慧 Data Warehouse…」→ 中文部分
@@ -252,6 +424,100 @@
   }
   function safeName(s) {
     return clean(String(s || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ")).replace(/\.+$/, "");
+  }
+  function smartName(m) {
+    let title = safeName(m.title).replace(FILE_EXT_RE, "");
+    let tag = "";
+    const w = title.match(/第\s*(\d{1,2})\s*週|week\s*0*(\d{1,2})|\bW0*(\d{1,2})\b/i);
+    const c = title.match(/第\s*(\d{1,2})\s*章|ch(?:apter|ap)?\.?\s*0*(\d{1,2})\b/i);
+    const l = title.match(/lec(?:ture)?\.?\s*0*(\d{1,2})\b|第\s*(\d{1,2})\s*講/i);
+    const num = (mm) => String(mm.slice(1).find(Boolean)).padStart(2, "0");
+    const hit = w || c || l;
+    if (w) tag = "W" + num(w);
+    else if (c) tag = "Ch" + num(c);
+    else if (l) tag = "L" + num(l);
+    if (hit) {
+      const rest = clean(title.replace(hit[0], " ")).replace(/^[\s_\-–:：|｜.]+|[\s_\-–:：|｜]+$/g, "");
+      if (rest) title = rest;
+      else tag = ""; // 標題就只有「Chap001」→ 不再重複加 Ch01
+    }
+    title = title.replace(/[\s_\-–]+$/g, "");
+    const date = (m.date || "").replace(/-/g, "");
+    const base = [date, tag, title.slice(0, 60)].filter(Boolean).join("_");
+    return { folder: "ee-class/" + shortCourse(m.course), base };
+  }
+
+  // ---------- 依單元分組 ----------
+  // 支援：第13章、第十章、第八章、CH14、ch12、Chap001、Chapter 3、第5週、Week 5、Lecture 2、第2講、單元3、Unit 3
+  function cnNum(t) {
+    if (/^\d+$/.test(t)) return +t;
+    const d = { 零: 0, 〇: 0, 一: 1, 二: 2, 兩: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    if (t === "十") return 10;
+    const m = t.match(/^([一二兩三四五六七八九])?十([一二三四五六七八九])?$/);
+    if (m) return (m[1] ? d[m[1]] : 1) * 10 + (m[2] ? d[m[2]] : 0);
+    return t.length === 1 && t in d ? d[t] : NaN;
+  }
+  function unitOf(title) {
+    const t = clean(title);
+    let m = t.match(/第\s*([0-9]{1,2}|[一二兩三四五六七八九十]{1,3})\s*(章|單元|講|週|周|課|回)/);
+    if (m) {
+      const n = cnNum(m[1]);
+      const kind = { 章: "章", 單元: "單元", 講: "講", 週: "週", 周: "週", 課: "課", 回: "回" }[m[2]];
+      if (n >= 0) return { kind, num: n };
+    }
+    m = t.match(/(?:^|[^A-Za-z])(?:ch|chap|chapter)\.?\s*0*(\d{1,2})(?!\d)/i);
+    if (m) return { kind: "章", num: +m[1] };
+    m = t.match(/(?:^|[^A-Za-z])(?:week|wk)\.?\s*0*(\d{1,2})(?!\d)|\bW0*(\d{1,2})\b/i);
+    if (m) return { kind: "週", num: +(m[1] || m[2]) };
+    m = t.match(/(?:^|[^A-Za-z])(?:lecture|lec)\.?\s*0*(\d{1,2})(?!\d)/i);
+    if (m) return { kind: "講", num: +m[1] };
+    m = t.match(/(?:^|[^A-Za-z])(?:unit|lesson)\s*0*(\d{1,2})(?!\d)/i);
+    if (m) return { kind: "單元", num: +m[1] };
+    return null;
+  }
+  function unitLabel(u) {
+    if (!u) return "其他";
+    return u.kind === "單元" ? `單元 ${u.num}` : `第 ${u.num} ${u.kind}`;
+  }
+  // 單元資料夾名稱（補零方便排序）：第08章、第05週、單元03；認不出來 → 其他
+  function unitFolder(title, section) {
+    const u = unitOf(title) || (section ? unitOf(section) : null);
+    if (!u) return "其他";
+    const n = String(u.num).padStart(2, "0");
+    return u.kind === "單元" ? `單元${n}` : `第${n}${u.kind}`;
+  }
+
+  // 公告／教材類型標籤
+  function kindTag(title) {
+    const t = title || "";
+    if (/解答|勾題|answer|solution/i.test(t)) return "解答";
+    if (/座位/.test(t)) return "座位表";
+    if (/成績|分數|grade/i.test(t)) return "成績";
+    if (/小考|測驗|考試|期中|期末|quiz|exam/i.test(t)) return "考試";
+    if (/投影片|講義|slides?|ppt|簡報/i.test(t)) return "投影片";
+    if (/練習|習題|作業|homework|exercise/i.test(t)) return "練習";
+    return "";
+  }
+  // 依單元分組：單元號碼小到大；同單元內依日期新到舊；認不出單元的放「其他」
+  function groupByUnit(items, getTitle, getDate) {
+    const groups = new Map();
+    items.forEach((it) => {
+      const u = unitOf(getTitle(it));
+      const key = u ? `${u.kind}|${String(u.num).padStart(3, "0")}` : "~其他";
+      if (!groups.has(key)) groups.set(key, { label: unitLabel(u), unit: u, items: [] });
+      groups.get(key).items.push(it);
+    });
+    const kindOrder = { 章: 1, 單元: 2, 講: 3, 週: 4, 課: 5, 回: 6 };
+    return [...groups.entries()]
+      .sort(([a, ga], [b, gb]) => {
+        if (a === "~其他") return 1;
+        if (b === "~其他") return -1;
+        return (kindOrder[ga.unit.kind] - kindOrder[gb.unit.kind]) || ga.unit.num - gb.unit.num;
+      })
+      .map(([, g]) => {
+        g.items.sort((x, y) => String(getDate(y) || "").localeCompare(String(getDate(x) || "")));
+        return g;
+      });
   }
 
   // 4) 取出頁面主要文字（給 AI 用）
@@ -285,7 +551,21 @@
     extractHomeworkList,
     extractBulletinList,
     extractBulletinContent,
+    extractMaterials,
+    unitOf,
+    unitLabel,
+    unitFolder,
+    kindTag,
+    groupByUnit,
     courseNameFromPage,
+    courseNameFromBulletin,
+    courseMetaFromPages,
+    courseFolder,
+    extractAttachments,
+    findDownloadLink,
+    extFromHeaders,
+    isDownloadHref,
+    smartName,
     shortCourse,
     safeName,
     parseDates,
