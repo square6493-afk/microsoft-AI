@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ee-class AI 小幫手",
-  "version": "0.11.0",
+  "version": "0.12.5",
   "description": "中央大學 ee-class 的 AI 助手：作業期限總覽、公告重點摘要、教材下載智慧命名、AI 助教。",
   "icons": {
     "16": "icons/icon16.png",
