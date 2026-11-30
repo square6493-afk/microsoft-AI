@@ -288,10 +288,18 @@
       const p = pathOf(href, base);
       if (/\/course\/material/i.test(p) && !/\/course\/material\/[^/]+\/\d+/.test(p) && /\(\d+\)\s*$/.test(clean(a.textContent))) return;
       const url = absUrl(href, base);
-      if (seen.has(url)) return;
+      // 教材檢視頁的「下載」(/media/download/N) 和清單裡的 /media/doc/N 是同一份教材：只留一筆，以檢視頁為準
+      const mid = (p.match(/^\/media\/(?:doc|download)\/(\d+)/i) || [])[1];
+      const key = mid ? "media:" + mid : url;
+      if (seen.has(key) && !(mid && /^\/media\/doc\//i.test(p) && seen.get(key).direct)) return;
       const row = a.closest("tr, li, .list-group-item, .card") || a.parentElement;
       const titleEl = a.querySelector("[title]");
-      const title = clean((titleEl && titleEl.getAttribute("title")) || a.getAttribute("title") || a.textContent);
+      let title = clean((titleEl && titleEl.getAttribute("title")) || a.getAttribute("title") || a.textContent);
+      if (/^(下載|download)$/i.test(title)) {
+        // 只寫「下載」的按鈕：用頁面標題當教材名稱
+        const h = doc.querySelector(".breadcrumb li.active, h1");
+        title = h ? clean(h.textContent).replace(/\s*(下載|download)\s*$/i, "") : "";
+      }
       if (!title || title.length < 2 || /^\d{1,3}(:\d{2}){1,2}$/.test(title)) return;
       const courseA =
         row &&
@@ -304,7 +312,7 @@
       const rowText = row ? clean(row.textContent) : "";
       const sec = rowText.match(/(?:^|\s)(\d+)\.\d+\s/);
       const cidM = courseA && pathOf(courseA.getAttribute("href"), base).match(/^\/course\/(\d+)/);
-      seen.set(url, {
+      seen.set(key, {
         courseId: cidM ? cidM[1] : "",
         section: sec && sections[sec[1]] ? sections[sec[1]] : "",
         title,
@@ -366,6 +374,18 @@
   }
 
   // 在教材檢視頁中找出真正的下載網址（按分數挑最像的）
+  // 教材檢視頁（/media/doc/…）會把簡報轉成一張張圖片：/sysdata/doc/…/images/1.jpg、2.jpg…
+  // 依頁碼排好回傳，可以用來把 .ppt 轉成 PDF
+  function extractSlideImages(doc, base) {
+    const seen = new Map();
+    doc.querySelectorAll("img[src], img[data-src], img[data-original]").forEach((img) => {
+      const u = img.getAttribute("src") || img.getAttribute("data-src") || img.getAttribute("data-original");
+      const m = u && u.match(/\/sysdata\/doc\/.+\/images\/(\d+)\.(jpe?g|png)(?:[?#]|$)/i);
+      if (m && !seen.has(+m[1])) seen.set(+m[1], { n: +m[1], url: absUrl(u, base), type: /png/i.test(m[2]) ? "png" : "jpg" });
+    });
+    return [...seen.values()].sort((a, b) => a.n - b.n);
+  }
+
   function findDownloadLink(doc, base) {
     const cands = [];
     doc.querySelectorAll("a[href], [data-url], [data-href], iframe[src], embed[src], object[data], source[src]").forEach((el) => {
@@ -544,6 +564,41 @@
     return text;
   }
 
+  // 5) 匯出成 .ics 行事曆（Outlook / Google 日曆 / Apple 日曆都能匯入）
+  function toICS(items) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const fmt = (d) =>
+      `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}T${pad(d.getUTCHours())}${pad(
+        d.getUTCMinutes()
+      )}00Z`;
+    const esc = (s) => String(s || "").replace(/([,;\\])/g, "\\$1").replace(/\n/g, "\\n");
+    const now = fmt(new Date());
+    const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//NCU ee-class AI Helper//ZH-TW", "CALSCALE:GREGORIAN"];
+    items.forEach((it, i) => {
+      const isDeadline = !((it.source === "calendar" || it.source === "bulletin") && !/^(作業|截止)$/.test(it.type));
+      const at = new Date(it.deadline);
+      const start = isDeadline ? new Date(at.getTime() - 30 * 60000) : at;
+      const end = isDeadline ? at : new Date(at.getTime() + 60 * 60000);
+      lines.push(
+        "BEGIN:VEVENT",
+        `UID:eeai-${i}-${at.getTime()}@ncueeclass`,
+        `DTSTAMP:${now}`,
+        `DTSTART:${fmt(start)}`,
+        `DTEND:${fmt(end)}`,
+        `SUMMARY:${esc(`【${it.course}】${it.title}${isDeadline ? " 截止" : ""}`)}`,
+        `DESCRIPTION:${esc(it.url || "")}`,
+        "BEGIN:VALARM",
+        "TRIGGER:-P1D",
+        "ACTION:DISPLAY",
+        `DESCRIPTION:${isDeadline ? "明天截止" : "明天要考試／活動"}`,
+        "END:VALARM",
+        "END:VEVENT"
+      );
+    });
+    lines.push("END:VCALENDAR");
+    return lines.join("\r\n");
+  }
+
   root.EEParser = {
     extractCourses,
     extractDeadlines,
@@ -563,6 +618,7 @@
     courseFolder,
     extractAttachments,
     findDownloadLink,
+    extractSlideImages,
     extFromHeaders,
     isDownloadHref,
     smartName,
@@ -570,6 +626,7 @@
     safeName,
     parseDates,
     extractMainText,
+    toICS,
     clean,
   };
 })(typeof window !== "undefined" ? window : globalThis);

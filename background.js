@@ -17,6 +17,8 @@ const DEFAULTS = {
   geminiModel: "gemini-3.6-flash",
   remindHours: 24,
   autoFile: true,
+  slidesAs: "pdf", // 簡報教材存成 PDF 或原檔
+  calendarApp: "outlook",
 };
 
 async function getSettings() {
@@ -64,8 +66,11 @@ const PROMPTS = {
       content:
         "你是國立中央大學學生的課程小助理。使用者會給你 ee-class 某個頁面的文字內容，請找出其中所有「公告」，並用繁體中文整理。" +
         "只能根據提供的內容回答，不要編造。回傳 JSON，格式：" +
-        '{"overall":"一句話總結這頁最需要注意的事","items":[{"title":"公告標題","course":"課程名稱(若有)","date":"公告日期(若有)","summary":"40字內重點","tag":"考試|作業|停課調課|成績|活動|其他","importance":"high|medium|low","action":"學生需要做的事，沒有就空字串"}]}' +
-        "。importance 判斷：影響考試、成績、期限、停課的為 high。若頁面沒有公告，items 回傳空陣列並在 overall 說明。",
+        '{"overall":"一句話總結這頁最需要注意的事","items":[{"title":"公告標題","course":"課程名稱(若有)","date":"公告日期(若有)","summary":"40字內重點","tag":"考試|作業|停課調課|成績|活動|其他","importance":"high|medium|low","action":"學生需要做的事，沒有就空字串",' +
+        '"event":{"what":"要記在行事曆上的事，15字內","when":"YYYY-MM-DD HH:mm 或 YYYY-MM-DD","kind":"考試|截止|停課|活動"}}]}' +
+        "。importance 判斷：影響考試、成績、期限、停課的為 high。若頁面沒有公告，items 回傳空陣列並在 overall 說明。" +
+        `event 規則：只有公告明確提到某個將要發生的日期（考試、繳交截止、停課、補課、活動）才填，否則 event 填 null。今天是 ${new Date().toLocaleDateString("sv-SE")}；` +
+        "公告只寫月日時，用最接近公告日期之後的那一年。只寫日期沒寫時間就只填日期。不要推測或編造日期。",
     },
     { role: "user", content: `頁面標題：${p.title}\n網址：${p.url}\n\n頁面內容：\n${p.text}` },
   ],
@@ -187,6 +192,11 @@ async function callAI(task, payload) {
 }
 
 // ---------- 示範模式（不需要金鑰，方便簡報展示） ----------
+function demoDate(days, hm) {
+  const d = new Date(Date.now() + days * 864e5);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${hm}`;
+}
+
 function demoAI(task, p) {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return wait(700).then(() => {
@@ -202,6 +212,7 @@ function demoAI(task, p) {
             tag: "考試",
             importance: "high",
             action: "更新行事曆，考試範圍為第 1–4 章。",
+            event: { what: "微積分期中考", when: demoDate(13, "10:00"), kind: "考試" },
           },
           {
             title: "作業三繳交期限延後",
@@ -211,6 +222,7 @@ function demoAI(task, p) {
             tag: "作業",
             importance: "high",
             action: "",
+            event: { what: "計概作業三截止", when: demoDate(3, "23:59"), kind: "截止" },
           },
           {
             title: "11/26 停課通知",

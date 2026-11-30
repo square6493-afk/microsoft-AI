@@ -1,10 +1,10 @@
 // content.js — 在 ee-class 頁面右側加上「小幫手」側欄。
 //
 // 結構：
-//   1. 小工具與共用函式（設定、AI 呼叫、下載、課程資料、公告附件）
-//   2. 側欄外框（Shadow DOM）、分頁切換
-//   3. DeadlinesView  期限：最近事件＋作業清單，到期提醒
-//   4. BulletinsView  公告：AI 摘要、依單元排列與附件下載
+//   1. 小工具與共用函式（設定、AI 呼叫、行事曆連結、下載、課程資料、公告與行事曆讀取）
+//   2. 側欄外框（Shadow DOM）、分頁切換、課程模式（在某門課頁面時只顯示那門課）
+//   3. DeadlinesView  期限：最近事件＋作業清單＋行事曆＋公告日期，加到行事曆、到期提醒
+//   4. BulletinsView  公告：AI 自動摘要（有快取）、公告日期轉行事曆、依單元排列與附件下載
 //   5. MaterialsView  教材：最新教材／本頁／公告附件／整門課，智慧命名、分資料夾、PDF 拆頁
 //   6. ChatView       AI 助教：根據目前頁面回答問題
 //   7. 示範資料與樣式（配色取自 ee-class）
@@ -46,6 +46,55 @@
     get: (k) => chrome.storage.local.get(k),
     set: (o) => chrome.storage.local.set(o),
   };
+  let calApp = "outlook";
+  const calName = () => (calApp === "google" ? "Google 日曆" : "Outlook");
+  chrome.storage.local.get("settings").then(({ settings = {} }) => (calApp = settings.calendarApp || "outlook"));
+  chrome.storage.onChanged.addListener((c) => c.settings && (calApp = (c.settings.newValue || {}).calendarApp || "outlook"));
+  // 公告／行事曆裡的「事件」（考試、活動、停課）從那個時間開始；作業和「截止」類則是截止前 30 分鐘到截止
+  const isEventItem = (x) => (x.source === "calendar" || x.source === "bulletin") && !/^(作業|截止)$/.test(x.type);
+  // 「新增事件」連結（時間一律用 UTC，避免時區解析問題）
+  function calendarUrl(x, d) {
+    const isDeadline = !isEventItem(x);
+    const start = isDeadline ? new Date(d.getTime() - 30 * 60000) : d;
+    const end = isDeadline ? d : new Date(d.getTime() + 60 * 60000);
+    const title = `${isDeadline ? "截止｜" : ""}${x.title}（${P.shortCourse(x.course)}）`;
+    const body = `ee-class：${x.url && x.url !== "#" ? x.url : ORIGIN + "/dashboard"}`;
+    if (calApp === "google") {
+      const g = (t) => t.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+      const q = new URLSearchParams({ action: "TEMPLATE", text: title, dates: `${g(start)}/${g(end)}`, details: body, location: "ee-class" });
+      return "https://calendar.google.com/calendar/render?" + q.toString();
+    }
+    const iso = (t) => t.toISOString().replace(/\.\d{3}Z$/, "Z");
+    const q = new URLSearchParams({ rru: "addevent", subject: title, startdt: iso(start), enddt: iso(end), body, location: "ee-class" });
+    return "https://outlook.office.com/calendar/action/compose?" + q.toString();
+  }
+  // 公告裡的日期 → 期限清單的項目（存在瀏覽器，期限分頁會一起顯示）
+  function bulletinEventItem(b, courseId) {
+    const ev = b && b.event;
+    if (!ev || !ev.when) return null;
+    const raw = String(ev.when).trim();
+    const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw + (ev.kind === "截止" ? "T23:59:00" : "T09:00:00") : raw.replace(" ", "T"));
+    if (isNaN(d)) return null;
+    return {
+      id: `bul|${ev.what || b.title}|${d.getTime()}`,
+      courseId: courseId || "",
+      course: b.course || "",
+      title: ev.what || b.title,
+      type: ev.kind === "截止" ? "截止" : ev.kind || "活動",
+      deadline: d.toISOString(),
+      allDay: /^\d{4}-\d{2}-\d{2}$/.test(raw),
+      status: "unknown",
+      url: courseId ? `${ORIGIN}/course/bulletin/${courseId}` : ORIGIN + "/dashboard/latestBulletin",
+      source: "bulletin",
+      from: b.title,
+    };
+  }
+  async function saveBulletinEvents(evs) {
+    if (!evs.length) return;
+    const { bulletinEvents = [] } = await storage.get("bulletinEvents");
+    const keep = bulletinEvents.filter((e) => new Date(e.deadline) > Date.now() - 7 * 864e5 && !evs.some((n) => n.id === e.id));
+    await storage.set({ bulletinEvents: [...keep, ...evs].slice(-200) });
+  }
 
   async function settings() {
     const { settings = {} } = await storage.get("settings");
@@ -106,7 +155,24 @@
     )
   );
   const body = h("div", { class: "body" });
-  panel.append(header, tabBar, body);
+  // 課程模式：在某門課的頁面時，所有分頁只顯示這門課
+  const scope = { cid: "", name: "", all: false };
+  const scopeBar = h("div", { class: "scope", hidden: true });
+  panel.append(header, tabBar, scopeBar, body);
+  const inCourse = () => !!scope.cid && !scope.all;
+  const scopeLabel = () => (scope.name ? P.shortCourse(scope.name) : "這門課");
+  function renderScope() {
+    if (!scope.cid) return (scopeBar.hidden = true);
+    scopeBar.hidden = false;
+    scopeBar.replaceChildren(
+      h("span", {}, scope.all ? "顯示全部課程" : `只顯示：${scopeLabel()}`),
+      h(
+        "button",
+        { class: "link", onclick: () => { scope.all = !scope.all; renderScope(); initialized = {}; show(current); } },
+        scope.all ? `只看${scopeLabel()}` : "看全部課程"
+      )
+    );
+  }
 
   // 每個分頁分開建立：某個分頁出錯時只影響那一頁，側欄和其他分頁照常可用
   function safeView(make, name) {
@@ -127,8 +193,26 @@
 
   let opened = false;
   let initialized = {};
+  // 等整個腳本載入完（getCourseMeta 等函式要用到的變數才準備好）再判斷課程
+  Promise.resolve().then(async () => {
+    const cid = courseIdFromPage();
+    if (!cid) return;
+    scope.cid = cid;
+    scope.name = P.courseNameFromPage(document) || "";
+    renderScope();
+    const meta = await getCourseMeta(cid);
+    if (meta && meta.name) {
+      scope.name = meta.name;
+      renderScope();
+    }
+  });
+  let autoStarted = false;
   function toggle(force) {
     opened = force == null ? !opened : force;
+    if (opened && !autoStarted && views.bulletins.autoRun) {
+      autoStarted = true;
+      views.bulletins.autoRun();
+    }
     panel.classList.toggle("open", opened);
     fab.classList.toggle("hide", opened);
     if (opened) show(current);
@@ -164,6 +248,7 @@
     const hideDone = h("input", { type: "checkbox", checked: true, onchange: () => render() });
     let items = [];
     let showFar = false;
+    const noticeBox = h("div", { class: "notice", role: "status" });
 
     const el = h(
       "section",
@@ -172,8 +257,10 @@
         "div",
         { class: "toolbar" },
         h("button", { class: "btn primary", onclick: () => refresh(true) }, "重新整理"),
+        h("button", { class: "btn", onclick: exportAll, title: "把所有還沒交的期限一次加到行事曆" }, "全部加到行事曆"),
         h("button", { class: "btn", onclick: aiExtract, title: "用 AI 讀取本頁，找出期限" }, "用 AI 找本頁期限")
       ),
+      noticeBox,
       h("label", { class: "small check" }, hideDone, " 隱藏已繳交"),
       status,
       list
@@ -232,6 +319,40 @@
           await sleep(300);
         }
 
+        // 3b) 各課程行事曆：老師另外加的考試、報告、活動（作業清單裡沒有的才補上）
+        const calItems = [];
+        const now0 = new Date();
+        const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        const calStart = ymd(new Date(now0.getTime() - 14 * 864e5)), calEnd = ymd(new Date(now0.getTime() + 180 * 864e5));
+        for (let i = 0; i < courses.length; i++) {
+          const c = courses[i];
+          status.textContent = `正在讀取行事曆 ${i + 1}/${courses.length}：${c.name}`;
+          try {
+            const evs = await fetchCourseCalendar(c.id, calStart, calEnd);
+            evs.forEach((e) => {
+              const title = P.clean(String(e.title || "").replace(/<[^>]+>/g, " "));
+              const raw = String(e.start || "");
+              if (!title || !raw) return;
+              let d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw + "T23:59:00" : raw.replace(" ", "T"));
+              if (isNaN(d)) return;
+              const tag = P.kindTag(title);
+              calItems.push({
+                courseId: c.id,
+                course: c.name,
+                title,
+                type: tag === "考試" ? "考試" : "行事曆",
+                deadline: d.toISOString(),
+                status: "unknown",
+                url: `${ORIGIN}/course/calendar/${c.id}`,
+                source: "calendar",
+              });
+            });
+          } catch (e) {
+            console.warn("[ee-class AI] 行事曆讀取失敗", c.name, e);
+          }
+          await sleep(200);
+        }
+
         // 4) 合併：同一個作業網址只留一筆；時間以最近事件為準，繳交狀態以作業清單為準
         const byUrl = new Map();
         const keyOf = (x) => (x.url ? new URL(x.url).pathname : x.title + "|" + x.deadline);
@@ -242,6 +363,16 @@
           byUrl.set(k, old ? { ...old, deadline: e.deadline, course: e.course || old.course } : e);
         });
         const found = [...byUrl.values()];
+        // 行事曆裡和作業同名的（同課程、同標題）就不重複列出
+        const norm = (t) => P.clean(t).replace(/\s+/g, "").toLowerCase();
+        const known = new Set(found.map((x) => norm(x.course) + "|" + norm(x.title)));
+        calItems.forEach((x) => {
+          const k = norm(x.course) + "|" + norm(x.title);
+          if (!known.has(k)) {
+            known.add(k);
+            found.push(x);
+          }
+        });
         if (!found.length && !courses.length) {
           status.textContent = "";
           list.replaceChildren(
@@ -256,7 +387,7 @@
         const now = Date.now();
         await storage.set({ deadlines: items, deadlinesAt: now, deadlinesVer: VERSION });
         chrome.runtime.sendMessage({ type: "checkNow" });
-        status.textContent = `最近事件 ${events.length} 筆＋${courses.length} 門課的作業清單，共 ${items.length} 項｜${new Date(now).toLocaleTimeString("zh-TW")}`;
+        status.textContent = `最近事件 ${events.length} 筆＋${courses.length} 門課的作業清單與行事曆，共 ${items.length} 項｜${new Date(now).toLocaleTimeString("zh-TW")}`;
         render();
       } catch (e) {
         status.textContent = "";
@@ -304,18 +435,69 @@
       }
     }
 
+    // 一次匯出：存成 .ics（下載／ee-class／ee-class-期限.ics），再打開對應行事曆的匯入頁
+    async function exportAll() {
+      const future = withBulletins()
+        .filter((x) => !inCourse() || x.courseId === scope.cid || (!x.courseId && P.shortCourse(x.course) === P.shortCourse(scope.name)))
+        .filter((x) => x.status !== "done" && new Date(x.deadline) > Date.now());
+      if (!future.length) return (status.textContent = "目前沒有要加到行事曆的期限。");
+      const url = URL.createObjectURL(new Blob([P.toICS(future)], { type: "text/calendar;charset=utf-8" }));
+      const r = await new Promise((res) =>
+        chrome.runtime.sendMessage({ type: "download", url, folder: "ee-class", base: "ee-class-期限", ext: ".ics" }, res)
+      );
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (!r || !r.ok) return (status.textContent = "存檔失敗：" + ((r && r.error) || "未知原因"));
+      if (calApp === "google") {
+        window.open("https://calendar.google.com/calendar/r/settings/export", "_blank", "noopener");
+        showNotice(
+          `已存成「下載／ee-class／ee-class-期限.ics」（${future.length} 項）。還差一步：在剛打開的 Google 日曆「匯入」頁，` +
+            `按「從電腦選取檔案」選這個檔案，再按「匯入」，期限才會出現在行事曆上。`
+        );
+      } else {
+        window.open("https://outlook.office.com/calendar/addcalendar", "_blank", "noopener");
+        showNotice(
+          `已存成「下載／ee-class／ee-class-期限.ics」（${future.length} 項）。還差一步：在剛打開的 Outlook 選「從檔案上傳」選這個檔案；` +
+            `或直接按兩下檔案，用 Outlook 開啟後匯入。`
+        );
+      }
+    }
+
+    // 期限分頁上方的提示框（可關閉），用來說明「還差哪一步」
+    function showNotice(text) {
+      noticeBox.replaceChildren(h("span", {}, text), h("button", { class: "link", onclick: () => noticeBox.replaceChildren() }, "知道了"));
+    }
+
     function alertBox(msg) {
       status.textContent = msg;
     }
 
+    let bulletinEvs = [];
+    storage.get("bulletinEvents").then(({ bulletinEvents = [] }) => { bulletinEvs = bulletinEvents; if (items.length) render(); });
+    chrome.storage.onChanged.addListener((c) => { if (c.bulletinEvents) { bulletinEvs = c.bulletinEvents.newValue || []; render(); } });
+    // 公告裡的日期：和既有項目同名、同一天的就不重複
+    const withBulletins = () => [
+      ...items,
+      ...bulletinEvs.filter(
+        (e) => !items.some((x) => sameTask(x.title, e.title) && Math.abs(new Date(x.deadline) - new Date(e.deadline)) < 864e5)
+      ),
+    ];
+
     function render() {
       const now = Date.now();
-      const shown = items
+      if (scope.cid && !scope.name) {
+        const hit = items.find((x) => x.courseId === scope.cid && x.course);
+        if (hit) {
+          scope.name = hit.course;
+          renderScope();
+        }
+      }
+      const shown = withBulletins()
+        .filter((x) => !inCourse() || x.courseId === scope.cid || (!x.courseId && P.shortCourse(x.course) === P.shortCourse(scope.name)))
         .filter((x) => !(hideDone.checked && x.status === "done"))
         .filter((x) => new Date(x.deadline) > now - 3 * 864e5) // 只顯示過期 3 天內
         .sort((a, b) => new Date(a.deadline) - new Date(b.deadline));
       if (!shown.length) {
-        list.replaceChildren(h("div", { class: "empty" }, "目前沒有要交的東西。"));
+        list.replaceChildren(h("div", { class: "empty" }, inCourse() ? "這門課目前沒有要交的東西。" : "目前沒有要交的東西。"));
         return;
       }
       const groups = [
@@ -356,6 +538,18 @@
           : x.status === "todo"
           ? h("span", { class: "badge todo" }, "未交")
           : null;
+      const calBtn = h(
+        "button",
+        {
+          class: "cal",
+          title: `在${calName()}新增這個事件`,
+          onclick: () => {
+            window.open(calendarUrl(x, d), "_blank", "noopener");
+            showNotice(`已在新分頁打開${calName()}，標題和時間都填好了。按頁面上方的「儲存」，才會真的加進行事曆。`);
+          },
+        },
+        `加到 ${calName()}`
+      );
       return h(
         "div",
         { class: `item u-${urgency}` },
@@ -363,13 +557,14 @@
           "div",
           { class: "imain" },
           h("a", { class: "title", href: x.url || "#" }, x.title, x.source === "ai" ? h("span", { class: "ai-tag" }, "AI 找到") : null),
-          h("div", { class: "meta" }, h("span", { class: "course", title: x.course }, P.shortCourse(x.course)), h("span", { class: "type" }, x.type), badge)
+          h("div", { class: "meta" }, h("span", { class: "course", title: x.course }, P.shortCourse(x.course)), h("span", { class: "type" }, x.source === "bulletin" ? `公告・${x.type}` : x.type), badge)
         ),
         h(
           "div",
           { class: "iwhen" },
           h("div", { class: "cd" }, countdown(d)),
-          h("div", { class: "when" }, "截止 " + fmtDate(d))
+          h("div", { class: "when" }, (isEventItem(x) ? "" : "截止 ") + (x.allDay ? fmtDate(d).replace(/ \d{2}:\d{2}$/, "") : fmtDate(d))),
+          ms > 0 ? calBtn : null
         )
       );
     }
@@ -413,11 +608,11 @@
     const el = h(
       "section",
       {},
-      h("p", { class: "muted small" }, "用 AI 整理所有課程最新 10 則公告的重點，依重要程度排列。"),
+      h("p", { class: "muted small" }, "打開小幫手時會自動用 AI 整理最新 10 則公告（在課程頁只整理這門課）；沒有新公告就沿用上次的結果。"),
       h(
         "div",
         { class: "toolbar" },
-        h("button", { class: "btn primary", onclick: () => run("latest") }, "摘要最新公告"),
+        h("button", { class: "btn primary", onclick: () => run(inCourse() ? "course" : "latest", { force: true }) }, "重新摘要"),
         h("button", { class: "btn", onclick: () => run("page") }, "只摘要本頁"),
         courseIdFromPage() ? h("button", { class: "btn", onclick: byUnit }, "本課公告依單元排列") : null
       ),
@@ -428,8 +623,11 @@
     const IMP = { high: "重要", medium: "注意", low: "參考" };
 
     // 讀取「最新公告」列表與前 10 則內文
-    async function bulletinList() {
-      const list = P.extractBulletinList(await fetchDoc("/dashboard/latestBulletin"), ORIGIN).slice(0, 10);
+    async function bulletinList(courseOnly) {
+      const list = (courseOnly
+        ? await fetchCourseBulletins(scope.cid)
+        : P.extractBulletinList(await fetchDoc("/dashboard/latestBulletin"), ORIGIN)
+      ).slice(0, 10);
       if (!list.length) throw new Error("讀不到最新公告，請確認已登入 ee-class。");
       return list;
     }
@@ -445,13 +643,13 @@
       }
       status.textContent = "";
     }
-    function payloadOf(list) {
+    function payloadOf(list, courseOnly) {
       const text = list
         .map((b, i) => `【公告 ${i + 1}】標題：${b.title}\n課程：${b.course}\n日期：${b.date}\n內文：${b.body}`)
         .join("\n\n");
       return {
-        title: "ee-class 最新公告（所有課程）",
-        url: ORIGIN + "/dashboard/latestBulletin",
+        title: courseOnly ? `${scope.name} 最新公告` : "ee-class 最新公告（所有課程）",
+        url: courseOnly ? `${ORIGIN}/course/bulletin/${scope.cid}` : ORIGIN + "/dashboard/latestBulletin",
         text,
       };
     }
@@ -469,12 +667,40 @@
       );
     }
 
-    function aiCards(r) {
+    function aiCards(r, courseId) {
       const items = (r.items || []).sort(
         (a, b) => ["high", "medium", "low"].indexOf(a.importance) - ["high", "medium", "low"].indexOf(b.importance)
       );
-      const cards = items.map((b) =>
-        h(
+      const evs = [];
+      const cards = items.map((b) => {
+        const ev = bulletinEventItem(b, courseId);
+        let evRow = null;
+        if (ev) {
+          evs.push(ev);
+          const d = new Date(ev.deadline);
+          const future = d > Date.now();
+          evRow = h(
+            "div",
+            { class: "evrow" },
+            h("span", {}, `${ev.type}　${ev.allDay ? fmtDate(d).replace(/ \d{2}:\d{2}$/, "") : fmtDate(d)}　${ev.title}`),
+            future
+              ? h(
+                  "button",
+                  {
+                    class: "cal",
+                    onclick: () => {
+                      window.open(calendarUrl(ev, d), "_blank", "noopener");
+                      out.querySelector(".overall").after(
+                        h("div", { class: "notice" }, `已打開${calName()}，按頁面上方的「儲存」才會加進行事曆。`)
+                      );
+                    },
+                  },
+                  `加到 ${calName()}`
+                )
+              : h("span", { class: "muted small" }, "已過")
+          );
+        }
+        return h(
           "div",
           { class: `bulletin imp-${b.importance}` },
           h(
@@ -486,10 +712,18 @@
           ),
           h("div", { class: "title" }, b.title),
           h("div", { class: "summary" }, b.summary),
-          b.action ? h("div", { class: "action" }, "要做：" + b.action) : null
-        )
-      );
-      return [h("div", { class: "overall" }, h("b", {}, "一句話總結："), r.overall || ""), ...cards];
+          b.action ? h("div", { class: "action" }, "要做：" + b.action) : null,
+          evRow
+        );
+      });
+      // 有日期的公告也放進「期限」分頁（示範模式不存）
+      settings().then((s) => !s.demoMode && saveBulletinEvents(evs.filter((e) => new Date(e.deadline) > Date.now())));
+      const n = evs.filter((e) => new Date(e.deadline) > Date.now()).length;
+      return [
+        h("div", { class: "overall" }, h("b", {}, "一句話總結："), r.overall || ""),
+        n ? h("div", { class: "muted small evnote" }, `有 ${n} 則公告提到之後的日期，已加進「期限」分頁。`) : null,
+        ...cards,
+      ];
     }
 
     // 本課程所有公告（含分頁），依單元分組，不需要 AI；並列出每則公告的附件
@@ -568,32 +802,59 @@
       }
     }
     const TAGK = { 考試: "t-exam", 練習: "t-hw", 投影片: "t-event", 解答: "t-grade", 成績: "t-grade", 座位表: "t-cancel" };
-    async function run(mode) {
-      out.replaceChildren(h("div", { class: "loading" }, "讀取公告中…"));
+
+    // opts.force：不管有沒有新公告都重新摘要；opts.auto：打開小幫手時自動執行
+    async function run(mode, opts = {}) {
+      if (!opts.auto || !out.children.length) out.replaceChildren(h("div", { class: "loading" }, "讀取公告中…"));
       status.textContent = "";
       try {
         const st = await aiStatus();
         if (st.demo) {
-          out.replaceChildren(...aiCards(await askAI("bulletins", pageInfo())));
+          out.replaceChildren(...aiCards(await askAI("bulletins", pageInfo()), scope.cid));
           return;
         }
+        const cid = mode === "course" || (mode === "page" && inCourse()) ? scope.cid : "";
         if (mode === "page") {
           const payload = pageInfo();
           if (!st.ready) return out.replaceChildren(needKeyBox("AI 摘要"), h("div", { class: "empty" }, `已讀取本頁 ${payload.text.length} 字，設定金鑰後即可摘要。`));
           out.replaceChildren(h("div", { class: "loading" }, "AI 整理中…"));
-          return out.replaceChildren(...aiCards(await askAI("bulletins", payload)));
+          return out.replaceChildren(...aiCards(await askAI("bulletins", payload), cid));
         }
-        const list = await bulletinList();
+        const courseOnly = mode === "course";
+        const list = await bulletinList(courseOnly);
+        // 最新公告和上次一樣 → 直接用上次的摘要，不再呼叫 AI
+        const sig = list.map((b) => `${b.title}|${b.date}`).join("§");
+        const key = courseOnly ? "c" + scope.cid : "all";
+        const { bulletinCache = {} } = await storage.get("bulletinCache");
+        const hit = bulletinCache[key];
+        if (!opts.force && hit && hit.sig === sig && st.ready) {
+          const t = new Date(hit.at).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit" });
+          const fresh = Date.now() - hit.at < 3 * 60000;
+          out.replaceChildren(h("div", { class: "muted small" }, fresh ? `${t} 自動整理好的。` : `${t} 整理的結果，之後沒有新公告。`), ...aiCards(hit.result, cid));
+          return;
+        }
         await fillBodies(list);
         if (!st.ready) return out.replaceChildren(needKeyBox("AI 摘要"), ...rawCards(list));
         out.replaceChildren(h("div", { class: "loading" }, `已讀取 ${list.length} 則公告，AI 整理中…`), ...rawCards(list));
-        out.replaceChildren(...aiCards(await askAI("bulletins", payloadOf(list))));
+        const r = await askAI("bulletins", payloadOf(list, courseOnly));
+        bulletinCache[key] = { sig, result: r, at: Date.now() };
+        await storage.set({ bulletinCache });
+        out.replaceChildren(...aiCards(r, cid));
       } catch (e) {
         status.textContent = "";
         out.replaceChildren(h("div", { class: "error" }, e.message));
       }
     }
-    return { el };
+
+    // 打開小幫手就先在背景整理（同一時間只跑一次）
+    let running = null;
+    async function autoRun() {
+      const s = await settings();
+      if (s.autoBulletins === false) return;
+      if (!running) running = run(inCourse() ? "course" : "latest", { auto: true }).finally(() => (running = null));
+      return running;
+    }
+    return { el, init: autoRun, autoRun };
   }
 
 
@@ -659,6 +920,7 @@
         status.textContent = "示範資料｜示範模式不會真的下載";
         return render();
       }
+      if (inCourse()) return loadWholeCourse(false);
       load(/\/(course|media)\//.test(location.pathname) ? "page" : "latest");
     }
 
@@ -730,7 +992,7 @@
         let found;
         if (mode === "latest") {
           const doc = await fetchDoc("/dashboard/latestMaterial");
-          found = P.extractMaterials(doc, ORIGIN);
+          found = P.extractMaterials(doc, ORIGIN).filter((m) => !inCourse() || m.courseId === scope.cid);
         } else {
           found = P.extractMaterials(document, location.href, P.courseNameFromPage(document));
           const pcid = courseIdFromPage();
@@ -848,7 +1110,8 @@
   // x: { url, direct, folder, name }；mode: auto | off | 2x2 | 3x2 | 2x1 | 1x2；回傳附註文字
   async function downloadOne(x, mode, setState) {
     setState = setState || (() => {});
-    const url = x.direct ? x.url : P.findDownloadLink(await fetchDoc(x.url), x.url);
+    const pageDoc = x.direct ? null : await fetchDoc(x.url);
+    const url = x.direct ? x.url : P.findDownloadLink(pageDoc, x.url);
     if (!url) throw new Error("沒有可下載的檔案（可能是外部連結或影片，請點開教材手動查看）");
     let ext = "";
     try {
@@ -860,7 +1123,21 @@
     }
     if (!ext && x.fileName) ext = (x.fileName.match(/\.[A-Za-z0-9]{1,6}$/) || [""])[0].toLowerCase();
     let dlUrl = url, note = "";
-    if (ext === ".pdf" && mode !== "off") {
+    // 簡報（.ppt／.pptx）：ee-class 檢視頁已經把每張投影片轉成圖片，組成一份 PDF（一頁一張），
+    // 不用安裝 PowerPoint 也能打開，平板上也方便畫重點。設定頁可改回下載原檔。
+    const slides = pageDoc && /^\.pptx?$|^$/.test(ext) ? P.extractSlideImages(pageDoc, x.url) : [];
+    if (slides.length && (await slideMode()) === "pdf") {
+      try {
+        dlUrl = await slidesToPdf(slides, setState);
+        note = `，已把 ${slides.length} 張投影片存成 PDF`;
+        ext = ".pdf";
+      } catch (e) {
+        console.warn("[ee-class AI] 投影片轉 PDF 失敗，改存原檔", e);
+        dlUrl = url;
+        note = "（轉 PDF 失敗，已存原檔）";
+      }
+    }
+    if (ext === ".pdf" && mode !== "off" && dlUrl === url) {
       setState("下載中…");
       const res = await fetch(url, { credentials: "include" });
       if (!res.ok) throw new Error(`下載失敗（${res.status}）`);
@@ -886,6 +1163,29 @@
     );
     if (!r || !r.ok) throw new Error((r && r.error) || "下載失敗");
     return note;
+  }
+
+  async function slideMode() {
+    const s = await settings();
+    return s.slidesAs === "original" ? "original" : "pdf";
+  }
+  // 投影片圖片 → PDF：每張圖一頁，頁面大小依圖片比例（寬 720pt），回傳 blob 網址
+  async function slidesToPdf(slides, setState) {
+    await loadPdfLibs();
+    const doc = await window.PDFLib.PDFDocument.create();
+    for (let i = 0; i < slides.length; i++) {
+      setState(`投影片轉 PDF ${i + 1}/${slides.length}…`);
+      const res = await fetch(slides[i].url, { credentials: "include" });
+      if (!res.ok) throw new Error(`第 ${slides[i].n} 張投影片讀取失敗（${res.status}）`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const img = slides[i].type === "png" ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
+      const w = 720, h = (img.height / img.width) * w;
+      doc.addPage([w, h]).drawImage(img, { x: 0, y: 0, width: w, height: h });
+    }
+    const out = await doc.save();
+    const u = URL.createObjectURL(new Blob([out], { type: "application/pdf" }));
+    setTimeout(() => URL.revokeObjectURL(u), 120000);
+    return u;
   }
 
   // ---------- 共用：課程基本資料（學年學期、課號），快取在瀏覽器 ----------
@@ -916,6 +1216,24 @@
       const meta = x.courseId ? metaMem[x.courseId] : null;
       x.folder = "ee-class/" + P.courseFolder(meta, x.course);
     });
+  }
+
+  // ---------- 共用：課程行事曆 ----------
+  // 行事曆頁面裡有 /ajax/sys.pages.course_calendar/getCalendarData/?courseId=…&ajaxAuth=… 的網址，
+  // 加上 start/end（YYYY-MM-DD）就能取得事件 JSON：[{ title, start, end, className, … }]
+  async function fetchCourseCalendar(cid, start, end) {
+    const res = await fetch(`${ORIGIN}/course/calendar/${cid}`, { credentials: "include" });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const m = html.match(/['"](\/ajax\/sys\.pages\.course_calendar\/getCalendarData\/[^'"]*)['"]/);
+    if (!m) return [];
+    const u = new URL(m[1].replace(/&amp;/g, "&"), ORIGIN);
+    u.searchParams.set("start", start);
+    u.searchParams.set("end", end);
+    const r = await fetch(u.href, { credentials: "include" });
+    if (!r.ok) return [];
+    const data = await r.json().catch(() => []);
+    return Array.isArray(data) ? data : [];
   }
 
   // ---------- 共用：本課程的所有公告（含分頁）與附件 ----------
@@ -1116,6 +1434,8 @@
     .icon.close { font-size: 20px; line-height: 1; padding: 2px 8px 4px; }
     .icon:hover { background: rgba(255,255,255,.15); }
 
+    .scope { display: flex; justify-content: space-between; align-items: center; padding: 5px 14px; font-size: 12.5px; background: #fbf8f3; border-bottom: 1px solid var(--line); color: var(--ink); }
+    .scope[hidden] { display: none; }
     .tabs { display: flex; border-bottom: 1px solid var(--line); background: var(--tint); }
     .tabs button { flex: 1; border: none; background: none; padding: 9px 0 8px; cursor: pointer; color: var(--sub); border-bottom: 2px solid transparent; }
     .tabs button:hover { color: var(--ink); }
@@ -1149,6 +1469,8 @@
     .type { color: var(--sub); }
     .badge { font-size: 12px; }
     .badge.todo { color: var(--red); } .badge.done { color: var(--green); }
+    .cal { margin-top: 3px; border: none; background: none; padding: 0; color: var(--link); font-size: 11.5px; cursor: pointer; }
+    .cal:hover { text-decoration: underline; }
     a.title { text-decoration: none; display: block; }
     a.title:hover { text-decoration: underline; }
     .iwhen { text-align: right; white-space: nowrap; font-size: 12px; color: var(--sub); }
@@ -1170,6 +1492,8 @@
     .bulletin .title { color: var(--ink); font-weight: 700; margin: 2px 0; }
     .bulletin .summary { color: #444; }
     .bulletin .action { margin-top: 3px; font-size: 12.5px; color: var(--ink); }
+    .evrow { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-top: 5px; padding: 4px 8px; background: var(--tint); font-size: 12.5px; }
+    .evnote { margin: -2px 0 6px; }
     .tag { font-size: 11.5px; color: var(--sub); border: 1px solid var(--line); padding: 0 5px; border-radius: 2px; }
     .t-exam { color: var(--red); border-color: #e8c4bf; }
     .imp { font-size: 12px; color: var(--sub); }

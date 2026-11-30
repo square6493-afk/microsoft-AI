@@ -80,9 +80,30 @@
   </div>
 
   <div class="card">
+    <h2>公告</h2>
+    <label class="switch"><input type="checkbox" id="autoBulletins"> 打開小幫手時，自動用 AI 整理最新公告</label>
+    <div class="hint">沒有新公告時會沿用上次的結果，不會重複使用 AI 額度。</div>
+  </div>
+
+  <div class="card">
     <h2>下載</h2>
     <label class="switch"><input type="checkbox" id="autoFile"> 在 ee-class 上自己點下載時，也自動存到課程資料夾</label>
     <div class="hint">例如在公告或教材頁直接點附件，檔案會存到「下載／ee-class／113-2_MT1032A_會計學／第14章／」，並保留原本的檔名。</div>
+    <label for="slidesAs" style="margin-top:12px">簡報（.ppt／.pptx）教材用小幫手下載時</label>
+    <select id="slidesAs">
+      <option value="pdf">存成 PDF（一頁一張投影片，不用 PowerPoint 也能開）</option>
+      <option value="original">下載原檔</option>
+    </select>
+  </div>
+
+  <div class="card">
+    <h2>行事曆</h2>
+    <label for="calendarApp">「期限」分頁的「加到…」按鈕要開啟</label>
+    <select id="calendarApp">
+      <option value="outlook">Outlook 網頁版（學校 Microsoft 帳號）</option>
+      <option value="google">Google 日曆</option>
+    </select>
+    <div class="hint">按下後會開啟新增事件的頁面，標題和時間已填好，確認後儲存即可。</div>
   </div>
 
   <div class="card">
