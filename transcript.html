@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>ee-class AI 小幫手｜逐字稿</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Microsoft JhengHei", "Noto Sans TC", "PingFang TC", sans-serif; background: #f4f2ef; color: #333; }
+  .wrap { max-width: 860px; margin: 28px auto; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; padding-bottom: 8px; border-bottom: 3px solid #8a7a6c; }
+  .sub { color: #777; margin: 0 0 16px; font-size: 13px; }
+  .card { background: #fff; border: 1px solid #e3e0dc; border-radius: 3px; padding: 16px 20px; margin-bottom: 14px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  .hint { font-size: 12px; color: #777; line-height: 1.6; }
+  button { background: #8a7a6c; color: #fff; border: none; padding: 7px 14px; border-radius: 3px; font-size: 14px; cursor: pointer; font-family: inherit; }
+  button:hover { background: #6f6155; } button:disabled { opacity: .45; cursor: default; }
+  button.secondary { background: #fff; color: #333; border: 1px solid #c9c4be; } button.secondary:hover { background: #f6f4f1; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #2a6db0; outline-offset: 1px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .src { font-size: 14px; margin: 4px 0 10px; }
+  #status { font-size: 13px; margin-top: 10px; white-space: pre-wrap; }
+  .bar { height: 6px; background: #eee9e3; border-radius: 3px; overflow: hidden; margin-top: 8px; }
+  .bar > i { display: block; height: 100%; width: 0; background: #8a7a6c; transition: width .2s; }
+  .ok { color: #2e7d32; } .bad { color: #c0392b; }
+  .hidden { display: none !important; }
+  #player { width: 100%; max-height: 320px; background: #000; margin-bottom: 8px; }
+  audio#player { background: none; }
+  .lines { max-height: 460px; overflow-y: auto; font-size: 14px; line-height: 1.7; border-top: 1px solid #e3e0dc; padding-top: 8px; }
+  .line { display: flex; gap: 10px; padding: 1px 0; }
+  .ts { color: #2a6db0; background: none; border: none; padding: 0; font-size: 13px; font-family: Consolas, monospace; cursor: pointer; flex: none; }
+  .ts:hover { text-decoration: underline; background: none; }
+  .notes { font-size: 14px; line-height: 1.75; white-space: pre-wrap; border-top: 1px solid #e3e0dc; padding-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>逐字稿 <span id="ver" style="font-size:13px;color:#777;font-weight:400"></span></h1>
+  <p class="sub">用 Google Gemini 把上課錄音或影片轉成有時間戳的逐字稿，並整理章節與重點。只處理你有權使用的檔案；ee-class 未開放下載的影片無法處理。</p>
+
+  <div class="card">
+    <h2>1. 選擇檔案</h2>
+    <div id="fromPage" class="src hidden"></div>
+    <div class="row">
+      <input type="file" id="file" accept="audio/*,video/*">
+    </div>
+    <p class="hint">支援 mp3、m4a、wav、mp4 等影音檔，最大 2GB（Gemini 免費方案的上限）。檔案只會暫時上傳到你設定的 Gemini 帳號，完成後自動刪除。</p>
+    <div class="row" style="margin-top:10px">
+      <button id="start" disabled>產生逐字稿</button>
+      <button id="stop" class="secondary hidden">停止</button>
+    </div>
+    <div class="bar"><i id="prog"></i></div>
+    <div id="status" role="status"></div>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <h2>2. 逐字稿</h2>
+    <video id="player" controls class="hidden"></video>
+    <div class="row" style="margin-bottom:8px">
+      <button id="saveTxt">存成 .txt</button>
+      <button id="saveSrt" class="secondary">存成 .srt 字幕</button>
+      <button id="makeNotes" class="secondary">整理章節與重點</button>
+    </div>
+    <p class="hint">AI 產生的逐字稿可能聽錯，專有名詞和數字請對照原始錄音。點時間可以跳到那個位置（只限從電腦選的檔案）。</p>
+    <div class="lines" id="lines"></div>
+  </div>
+
+  <div class="card hidden" id="notesCard">
+    <h2>3. 章節與重點</h2>
+    <div class="row" style="margin-bottom:8px"><button id="saveNotes" class="secondary">存成 .md</button></div>
+    <div class="notes" id="notes"></div>
+  </div>
+</div>
+<script src="transcript.js"></script>
+</body>
+</html>

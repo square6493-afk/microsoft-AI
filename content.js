@@ -1112,9 +1112,11 @@
     setState = setState || (() => {});
     const pageDoc = x.direct ? null : await fetchDoc(x.url);
     const url = x.direct ? x.url : P.findDownloadLink(pageDoc, x.url);
-    if (!url) throw new Error("沒有可下載的檔案（可能是外部連結或影片，請點開教材手動查看）");
+    // 有些老師關閉了「下載」，檢視頁只有投影片圖片：這時直接把投影片組成 PDF
+    const allSlides = pageDoc ? P.extractSlideImages(pageDoc, x.url) : [];
+    if (!url && !allSlides.length) throw new Error("沒有可下載的檔案（可能是外部連結或影片，請點開教材手動查看）");
     let ext = "";
-    try {
+    if (url) try {
       const head = await fetch(url, { method: "HEAD", credentials: "include" });
       if (/text\/html/i.test(head.headers.get("content-type") || "")) throw new Error("連結是網頁不是檔案（可能是外部連結，請點開教材手動查看）");
       ext = P.extFromHeaders(head.headers.get("content-disposition"), head.headers.get("content-type"), head.url);
@@ -1125,13 +1127,14 @@
     let dlUrl = url, note = "";
     // 簡報（.ppt／.pptx）：ee-class 檢視頁已經把每張投影片轉成圖片，組成一份 PDF（一頁一張），
     // 不用安裝 PowerPoint 也能打開，平板上也方便畫重點。設定頁可改回下載原檔。
-    const slides = pageDoc && /^\.pptx?$|^$/.test(ext) ? P.extractSlideImages(pageDoc, x.url) : [];
-    if (slides.length && (await slideMode()) === "pdf") {
+    const slides = !url || /^\.pptx?$|^$/.test(ext) ? allSlides : [];
+    if (slides.length && (!url || (await slideMode()) === "pdf")) {
       try {
         dlUrl = await slidesToPdf(slides, setState);
-        note = `，已把 ${slides.length} 張投影片存成 PDF`;
+        note = `，已把 ${slides.length} 張投影片存成 PDF${url ? "" : "（老師未開放下載原檔）"}`;
         ext = ".pdf";
       } catch (e) {
+        if (!url) throw new Error("投影片轉 PDF 失敗：" + e.message);
         console.warn("[ee-class AI] 投影片轉 PDF 失敗，改存原檔", e);
         dlUrl = url;
         note = "（轉 PDF 失敗，已存原檔）";
@@ -1323,16 +1326,46 @@
     const chips = ["整理這頁的重點", "這頁有什麼要交的？", "根據這頁出 3 題練習題"].map((q) =>
       h("button", { class: "chip", onclick: () => send(q) }, q)
     );
+    const trBox = h("div", { class: "trbox" });
     const el = h(
       "section",
       { class: "chat" },
       readInfo,
+      trBox,
       log,
       h("div", { class: "chips" }, chips),
       h("div", { class: "composer" }, input, h("button", { class: "btn primary", onclick: () => send() }, "送出"))
     );
 
+    // 逐字稿：影片頁且老師有開放下載才能用 ee-class 的影片；也可以從電腦選檔案
+    async function openTranscript(src) {
+      const q = { title: (document.querySelector(".breadcrumb li.active, h1") || {}).textContent || document.title };
+      if (src) {
+        const item = { courseId: courseIdFromPage(), course: P.courseNameFromPage(document) || "" };
+        await applyCourseFolders([item]).catch(() => (item.folder = "ee-class/逐字稿"));
+        Object.assign(q, { src, folder: (item.folder || "ee-class") + "/逐字稿" });
+      }
+      chrome.runtime.sendMessage({ type: "openTranscript", params: src ? { ...q, title: P.clean(q.title).replace(/\s*(下載|download)\s*$/i, "") } : {} });
+    }
+    function renderTranscriptBox() {
+      const v = document.querySelector("video");
+      const dl = document.querySelector('a[href*="/media/download/"], a[href*="/filedownload/"]');
+      const upload = h("button", { class: "btn", onclick: () => openTranscript("") }, "從電腦選錄音／影片");
+      if (!v) return trBox.replaceChildren(h("div", { class: "trrow" }, h("span", { class: "muted small" }, "逐字稿："), upload));
+      trBox.replaceChildren(
+        h(
+          "div",
+          { class: "trrow" },
+          dl
+            ? h("button", { class: "btn primary", onclick: () => openTranscript(new URL(dl.getAttribute("href"), location.href).href) }, "產生這部影片的逐字稿")
+            : h("span", { class: "muted small" }, "這部影片未開放下載，無法產生逐字稿。"),
+          upload
+        )
+      );
+    }
+
     function init() {
+      renderTranscriptBox();
       const t = pageInfo().text;
       readInfo.textContent = `會根據這一頁回答：${document.title.split("|")[0].trim().slice(0, 24)}（${t.length} 字）`;
       if (!log.children.length)
@@ -1530,6 +1563,8 @@
     .msg.user { align-self: flex-end; background: var(--tint); border: 1px solid var(--line); padding: 6px 10px; border-radius: 3px; }
     .msg.assistant { align-self: flex-start; padding: 0 0 0 10px; border-left: 2px solid var(--brand); }
     .msg.pending { color: var(--sub); } .msg.err { color: var(--red); border-left-color: var(--red); }
+    .trbox { padding: 6px 14px; border-bottom: 1px solid var(--line); }
+    .trrow { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .chips { display: flex; gap: 6px; flex-wrap: wrap; padding: 6px 14px; }
     .chip { border: 1px solid #c9c4be; background: #fff; color: var(--ink); border-radius: 3px; padding: 2px 8px; font-size: 12px; cursor: pointer; }
     .chip:hover { background: var(--tint); }

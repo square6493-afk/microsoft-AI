@@ -2,6 +2,7 @@
 //   • 呼叫 AI 服務（Azure OpenAI／Google Gemini／OpenAI，皆為 OpenAI 相容的 chat/completions）
 //   • 下載改名：插件發起的下載套用智慧命名；使用者自己點的 ee-class 下載存到課程資料夾
 //   • 到期提醒（chrome.alarms 每 30 分鐘檢查一次）
+//   • 打開逐字稿頁（transcript.html，用 Gemini 把影音檔轉成逐字稿）
 //   • 示範模式的假資料（不需要金鑰，方便簡報展示）
 "use strict";
 
@@ -343,6 +344,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       })
     );
     return true;
+  }
+  if (msg.type === "openTranscript") {
+    const q = new URLSearchParams(msg.params || {}).toString();
+    chrome.tabs.create({ url: chrome.runtime.getURL("transcript.html" + (q ? "?" + q : "")) });
+    return;
   }
   if (msg.type === "openOptions") {
     chrome.runtime.openOptionsPage();
