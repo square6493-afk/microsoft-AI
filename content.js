@@ -1309,11 +1309,12 @@
   }
 
   // ================= 4. AI 助教 =================
+  const MAX_SLIDES = 60; // 一次最多交給 AI 的投影片張數
   function ChatView() {
     const log = h("div", { class: "chatlog" });
     const input = h("textarea", {
       rows: 2,
-      placeholder: "問問這一頁的內容…（Enter 送出，Shift+Enter 換行）",
+      placeholder: "問問正在看的內容…（Enter 送出，Shift+Enter 換行）",
       onkeydown: (e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
@@ -1323,7 +1324,33 @@
     });
     const history = [];
     const readInfo = h("div", { class: "readinfo" });
-    const chips = ["整理這頁的重點", "這頁有什麼要交的？", "根據這頁出 3 題練習題"].map((q) =>
+    // 教材檢視頁的簡報是一張張圖片，頁面上幾乎沒有文字：把投影片圖片一起交給 AI（Gemini、Azure OpenAI 都看得懂圖片）
+    const slideList = () => P.extractSlideImages(document, location.href);
+    const onSlides = slideList().length > 0;
+    const slideCache = new Map(); // 頁碼 → 縮小後的圖片（data URL）
+    let readTimer = null;
+    // 學生正在看的那一張：投影片圖片中，在畫面上露出面積最大的那張
+    function currentSlide() {
+      let best = 1, bestArea = 0;
+      document.querySelectorAll("img").forEach((img) => {
+        const m = (img.getAttribute("src") || "").match(/\/sysdata\/doc\/.+\/images\/(\d+)\.(jpe?g|png)/i);
+        if (!m) return;
+        const r = img.getBoundingClientRect();
+        const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+        const hh = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+        const st = getComputedStyle(img);
+        if (st.visibility === "hidden" || st.display === "none" || +st.opacity === 0) return;
+        if (w * hh > bestArea) { bestArea = w * hh; best = +m[1]; }
+      });
+      return best;
+    }
+    // 按鈕上顯示簡短文字，實際交給 AI 的是完整的指示
+    const SLIDE_ASK = {
+      "白話解釋這一張": "請用白話解釋我現在看的這一張投影片：1) 這張在講什麼（兩三句）2) 出現的專有名詞、公式或圖表分別是什麼意思 3) 舉一個生活或新聞上的例子 4) 和前一張、後一張的關係。",
+      "這張可能怎麼考？": "根據我現在看的這一張投影片，老師可能會怎麼出考題？請列出 2–3 個可能的考點，各附一題簡短的練習題和答案。",
+      "整理整份簡報的重點": "請整理整份簡報的重點：先用一句話說明這一章在講什麼，再依投影片順序條列重點觀念（註明第幾張），最後列出可能的考點。",
+    };
+    const chips = (onSlides ? Object.keys(SLIDE_ASK) : ["整理這頁的重點", "這頁有什麼要交的？", "根據這頁出 3 題練習題"]).map((q) =>
       h("button", { class: "chip", onclick: () => send(q) }, q)
     );
     const trBox = h("div", { class: "trbox" });
@@ -1367,7 +1394,16 @@
     function init() {
       renderTranscriptBox();
       const t = pageInfo().text;
-      readInfo.textContent = `會根據這一頁回答：${document.title.split("|")[0].trim().slice(0, 24)}（${t.length} 字）`;
+      const n = slideList().length;
+      const name = document.title.split("|")[0].trim().slice(0, 24);
+      readInfo.textContent = n ? `會根據你正在看的投影片回答：${name}` : `會根據這一頁回答：${name}（${t.length} 字）`;
+      // 簡報頁：隨時顯示「正在看第幾張」，翻頁後問問題就會看新的那張
+      if (n && !readTimer) {
+        readTimer = setInterval(() => {
+          if (!el.isConnected || el.closest("[hidden]")) return;
+          readInfo.textContent = `會根據你正在看的投影片回答：${name}（第 ${currentSlide()}／${n} 張）`;
+        }, 800);
+      }
       if (!log.children.length)
         bubble("assistant", "可以問這一頁的內容，例如公告在說什麼、作業要交什麼，或請它出幾題練習題。");
     }
@@ -1388,11 +1424,25 @@
         return;
       }
       bubble("user", q);
-      history.push({ role: "user", content: q });
+      // 簡報頁：預設只看「現在這一張」和前後各一張；要整份重點時才看全部
+      const whole = q === "整理整份簡報的重點" || /整份|全部|整章|這一章|整個簡報/.test(q);
+      const cur = onSlides ? currentSlide() : 0;
+      const ask = SLIDE_ASK[q] || q;
+      history.push({ role: "user", content: onSlides && !whole ? `（我現在在看第 ${cur} 張）${ask}` : ask });
       const wait = bubble("assistant pending", "思考中…");
       try {
         const info = pageInfo();
-        const ans = await askAI("chat", { ...info, text: info.text.slice(0, 10000), history: history.slice(-10) });
+        let images, imageNote;
+        if (onSlides && !st.demo) {
+          const all = slideList();
+          const pick = whole ? all.slice(0, MAX_SLIDES) : all.filter((x) => Math.abs(x.n - cur) <= 1);
+          images = await loadSlides(pick, (i, n) => (wait.textContent = `讀取投影片 ${i}/${n}…`));
+          imageNote = whole
+            ? `以下是整份簡報的 ${pick.length} 張投影片，依序為第 ${pick[0].n} 到第 ${pick[pick.length - 1].n} 張。`
+            : `學生現在正在看第 ${cur} 張。以下依序是第 ${pick.map((x) => x.n).join("、")} 張投影片（前後各一張供參考），請以第 ${cur} 張為主回答。`;
+          wait.textContent = whole ? `AI 正在看整份簡報（${images.length} 張）…` : `AI 正在看第 ${cur} 張投影片…`;
+        }
+        const ans = await askAI("chat", { ...info, text: info.text.slice(0, 10000), images, imageNote, history: history.slice(-10) });
         wait.textContent = ans;
         wait.className = "msg assistant";
         history.push({ role: "assistant", content: ans });
@@ -1402,6 +1452,27 @@
         history.pop();
       }
       log.scrollTop = log.scrollHeight;
+    }
+    // 投影片圖片縮小成寬 1024 的 JPEG（data URL），減少傳給 AI 的大小
+    async function loadSlides(list, onProgress) {
+      const out = [];
+      const pick = list.slice(0, MAX_SLIDES);
+      for (let i = 0; i < pick.length; i++) {
+        if (slideCache.has(pick[i].n)) { out.push(slideCache.get(pick[i].n)); continue; }
+        onProgress(i + 1, pick.length);
+        const res = await fetch(pick[i].url, { credentials: "include" });
+        if (!res.ok) continue;
+        const bmp = await createImageBitmap(await res.blob());
+        const scale = Math.min(1, 1024 / bmp.width);
+        const c = new OffscreenCanvas(Math.round(bmp.width * scale), Math.round(bmp.height * scale));
+        c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+        const blob = await c.convertToBlob({ type: "image/jpeg", quality: 0.7 });
+        const data = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+        slideCache.set(pick[i].n, data);
+        out.push(data);
+      }
+      if (!out.length) throw new Error("讀不到投影片圖片，請重新整理頁面再試。");
+      return out;
     }
     return { el, init };
   }

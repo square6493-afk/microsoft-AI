@@ -105,8 +105,14 @@ const PROMPTS = {
         "你是國立中央大學學生的 AI 助教，協助學生理解 ee-class 上的課程內容。請用繁體中文、條列清楚、簡潔地回答。" +
         "優先根據下方「目前頁面內容」回答；頁面沒有提到的資訊要明確說「頁面上沒有提到」，再視情況補充一般知識並標註。" +
         "不要替學生直接完成要繳交的作業，可以提供觀念說明、解題方向與練習題。\n\n" +
-        `【目前頁面】${p.title}\n${p.text}`,
+        (p.images && p.images.length
+          ? `這一頁是上課簡報，學生正一張一張閱讀，投影片圖片附在下一則訊息。請根據投影片內容、用學生聽得懂的白話回答，引用時註明「第 N 張」。\n\n【目前頁面】${p.title}`
+          : `【目前頁面】${p.title}\n${p.text}`),
     },
+    ...(p.images && p.images.length
+      ? [{ role: "user", content: [{ type: "text", text: p.imageNote || `以下是「${p.title}」的 ${p.images.length} 張投影片。` },
+          ...p.images.map((u) => ({ type: "image_url", image_url: { url: u } }))] }]
+      : []),
     ...p.history,
   ],
 };
